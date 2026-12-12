@@ -1,53 +1,72 @@
-"""Labor Law Posting Intelligence - Build Day demo (Claude + Tavily)."""
+"""Labor Law Posting Intelligence - Build Day demo (Claude + Tavily). Multi-page dashboard."""
 import json
 import os
 
 import pandas as pd
+import plotly.express as px
 import streamlit as st
+import streamlit.components.v1 as components
 
 import db
 import seed
 
-st.set_page_config(page_title="Labor Law Posting Intelligence", page_icon="📋", layout="wide")
+st.set_page_config(page_title="Labor Law Posting Intelligence", page_icon="🏛️", layout="wide")
 
 db.init()
 if not db.q("SELECT count(*) AS n FROM postings")[0]["n"]:
     seed.run()
-import agents  # noqa: E402  (after .env / db exist)
+import agents  # noqa: E402
 
-HEALTH_ORDER = ["Healthy", "Healthy (moved)", "Auto-updated, pending QC", "Unreachable", "Broken",
-                "Needs human action", "Not checked", "No source on file"]
+NAVY, BLUE, GOLD, RED, GREEN, GRAY = "#162e51", "#1a4480", "#ffbe2e", "#b50909", "#00a91c", "#71767a"
+HEALTH_COLORS = {"Healthy": GREEN, "Healthy (moved)": "#4d8055", "Auto-updated, pending QC": GOLD,
+                 "Unreachable": "#e66f0e", "Broken": RED, "Needs human action": "#8b0a03",
+                 "Not checked": "#a9aeb1", "No source on file": "#dfe1e2", "Discontinued": "#565c65"}
 JNAME = {r["code"]: r["name"] for r in db.q("SELECT code,name FROM jurisdictions")}
+PLOT = dict(template="plotly_white", font=dict(family="Source Sans Pro, Segoe UI, sans-serif", color="#1b1b1b"),
+            margin=dict(l=10, r=10, t=40, b=10))
+
+st.markdown(f"""
+<style>
+  .block-container {{padding-top: 1.2rem; max-width: 1300px;}}
+  .gov-banner {{background:{NAVY}; color:white; padding:14px 22px; border-radius:6px; margin-bottom:18px;
+               border-bottom:4px solid {GOLD};}}
+  .gov-banner h1 {{color:white; font-size:1.55rem; margin:0; font-weight:700; padding:0;}}
+  .gov-banner p {{color:#dfe1e2; margin:2px 0 0 0; font-size:.92rem;}}
+  .kpi {{background:white; border:1px solid #dfe1e2; border-left:6px solid {BLUE}; border-radius:6px;
+        padding:14px 16px;}}
+  .kpi .v {{font-size:1.9rem; font-weight:700; color:{NAVY}; line-height:1.1;}}
+  .kpi .l {{font-size:.85rem; color:{GRAY}; text-transform:uppercase; letter-spacing:.04em;}}
+  .pill {{display:inline-block; padding:2px 10px; border-radius:12px; font-size:.78rem; font-weight:600;
+         color:white; margin-right:6px;}}
+  .muted {{color:{GRAY}; font-size:.88rem;}}
+  .disclaimer {{background:#f0f0f0; border-left:4px solid {GRAY}; padding:8px 12px; font-size:.82rem;
+               color:#3d4551; border-radius:4px; margin-top:14px;}}
+</style>""", unsafe_allow_html=True)
+
+
+# ------------------------------------------------------------------ helpers
+def banner(title, sub):
+    st.markdown(f'<div class="gov-banner"><h1>{title}</h1><p>{sub}</p></div>', unsafe_allow_html=True)
+
+
+def kpis(items):
+    cols = st.columns(len(items))
+    for c, (label, value, color) in zip(cols, items):
+        c.markdown(f'<div class="kpi" style="border-left-color:{color}"><div class="v">{value}</div>'
+                   f'<div class="l">{label}</div></div>', unsafe_allow_html=True)
+
+
+def pill(text, color):
+    return f'<span class="pill" style="background:{color}">{text}</span>'
 
 
 def disclaimer():
-    st.caption(f"⚖️ {db.DISCLAIMER}")
-
-
-# ------------------------------------------------------------------ sidebar
-with st.sidebar:
-    st.markdown("## 📋 Labor Law Posting Intelligence")
-    st.caption("Claude reasons · Tavily reads the live web · official sources only")
-    role = st.radio("Portal", ["Research (internal)", "Customer (employer / HR)"], index=1 if os.getenv("LLPI_ROLE") == "customer" else 0)
-    reviewer = st.text_input("Reviewer name", "Nathan") if role.startswith("Research") else "Customer"
-    tk, ak = agents.keys_ok()
-    st.write(("✅" if tk else "❌") + " TAVILY_API_KEY   " + ("✅" if ak else "❌") + " ANTHROPIC_API_KEY")
-    if not (tk and ak):
-        st.warning("Add your keys to the .env file in the app folder, then restart.")
-    st.markdown("---")
-    st.markdown("**Agent activity log** (live)")
-    for r in db.q("SELECT * FROM agent_log ORDER BY id DESC LIMIT 12"):
-        icon = "🔎" if r["tool"] == "Tavily" else ("🧠" if r["tool"] == "Claude" else "⚙️")
-        st.caption(f"{icon} {r['ts'][11:]} **{r['tool']}** {r['action']}  \n{(r['query'] or '')[:70]}  \n→ {(r['result'] or '')[:90]}")
-    with st.expander("Admin"):
-        if st.button("Reset demo data (re-import seed files)"):
-            seed.run()
-            st.rerun()
+    st.markdown(f'<div class="disclaimer">⚖️ {db.DISCLAIMER}</div>', unsafe_allow_html=True)
 
 
 def sources_df(juris=None):
     sql = """SELECT s.id AS source_id, p.id AS posting_id, p.jurisdiction, p.name, p.requirement, s.url,
-             s.source_class, s.link_health, s.last_http_status, s.last_checked
+             s.source_class, s.link_health, s.last_http_status, s.last_checked, s.original_url
              FROM posting_sources s JOIN postings p ON p.id=s.posting_id"""
     args = ()
     if juris:
@@ -56,77 +75,278 @@ def sources_df(juris=None):
     return pd.DataFrame(db.q(sql + " ORDER BY p.jurisdiction, p.id", args))
 
 
-def recovery_log(source_id):
+def history_df():
+    h = pd.DataFrame(db.q("SELECT * FROM history_changes"))
+    live = db.q("""SELECT p.jurisdiction, p.name AS posting, c.summary, c.update_type, substr(c.reviewed_date,1,10) AS date
+                   FROM changes c JOIN versions v ON v.id=c.version_id JOIN postings p ON p.id=v.posting_id
+                   WHERE c.review_status='Approved'""")
+    if live:
+        l = pd.DataFrame(live)
+        l["year"] = pd.to_datetime(l["date"]).dt.year
+        l["source"] = "Approved in app"
+        h = pd.concat([h, l], ignore_index=True)
+    if h.empty:
+        return h
+    h["date"] = pd.to_datetime(h["date"], errors="coerce")
+    h["month"] = h["date"].dt.month_name().str[:3]
+    h["Jurisdiction"] = h["jurisdiction"].map(JNAME)
+    h["Type"] = h["update_type"].map({"M": "Mandatory (M)", "Non": "Non-mandatory"})
+    return h
+
+
+def recovery_timeline(source_id):
     rows = db.q("SELECT ts,step,result,candidates,outcome FROM link_recovery_log WHERE source_id=? ORDER BY id", (source_id,))
     if not rows:
-        st.caption("No recovery log yet.")
+        st.caption("No recovery activity yet.")
         return
     for r in rows:
-        st.markdown(f"**{r['step']}** — {r['result']}" + (f"  \n`{r['outcome']}`" if r["outcome"] else ""))
-        cand = r["candidates"]
-        if cand and cand not in ("", "[]"):
-            try:
-                c = json.loads(cand)
-                st.dataframe(pd.DataFrame(c if isinstance(c, list) and c and isinstance(c[0], dict) else {"url": c}), hide_index=True)
-            except Exception:
-                st.caption(cand[:400])
+        oc = r["outcome"] or ""
+        color = GREEN if "Healthy" in oc else (GOLD if "QC" in oc else (RED if "human" in oc.lower() else BLUE))
+        with st.container(border=True):
+            st.markdown(f"{pill(r['step'], color)} <span class='muted'>{r['ts'][11:]}</span>", unsafe_allow_html=True)
+            st.write(r["result"])
+            cand = r["candidates"]
+            if cand and cand not in ("", "[]"):
+                try:
+                    c = json.loads(cand)
+                    if isinstance(c, list) and c and isinstance(c[0], dict):
+                        st.dataframe(pd.DataFrame(c), hide_index=True, width="stretch",
+                                     column_config={"url": st.column_config.LinkColumn("url"),
+                                                    "confidence": st.column_config.ProgressColumn("confidence", min_value=0, max_value=1)})
+                    elif isinstance(c, list) and c:
+                        for u in c[:6]:
+                            st.markdown(f"- {u}")
+                except Exception:
+                    st.caption(cand[:300])
+
+
+def sidebar():
+    with st.sidebar:
+        tk, ak = agents.keys_ok()
+        st.markdown(("🟢" if tk else "🔴") + " Tavily  " + ("🟢" if ak else "🔴") + " Claude")
+        st.session_state.setdefault("reviewer", "Nathan")
+        st.session_state.reviewer = st.text_input("Reviewer", st.session_state.reviewer)
+        with st.expander("Live agent activity", expanded=True):
+            for r in db.q("SELECT * FROM agent_log ORDER BY id DESC LIMIT 6"):
+                icon = "🔎" if r["tool"] == "Tavily" else ("🧠" if r["tool"] == "Claude" else "👤")
+                st.caption(f"{icon} {r['ts'][11:]} **{r['tool']}** · {r['action']}")
+
+
+# ================================================================== INTELLIGENCE
+def page_overview():
+    banner("Labor Law Posting Intelligence",
+           "Required workplace postings for U.S. Federal, California, Virginia and Ontario · official sources only · Claude + Tavily")
+    src = sources_df()
+    h = history_df()
+    pend = db.q("SELECT count(*) n FROM changes WHERE review_status='Pending QC'")[0]["n"]
+    healthy = int(src.link_health.isin(["Healthy", "Healthy (moved)"]).sum())
+    checked = int((~src.link_health.isin(["Not checked", "No source on file"])).sum())
+    kpis([("Postings tracked", len(src), BLUE),
+          ("Jurisdictions", src.jurisdiction.nunique(), BLUE),
+          ("Healthy links", f"{healthy}/{checked or '—'}", GREEN),
+          ("Need human action", int((src.link_health == "Needs human action").sum()), RED),
+          ("Changes pending QC", pend, GOLD)])
+    st.write("")
+    sel = st.multiselect("Jurisdictions", list(JNAME), default=["US-FED", "US-CA", "US-VA", "CA-ON"], format_func=lambda c: JNAME[c])
+    hh = h[h.jurisdiction.isin(sel)] if not h.empty else h
+    c1, c2 = st.columns([3, 2])
+    with c1, st.container(border=True):
+        if not hh.empty:
+            y = hh.groupby(["year", "Type"]).size().reset_index(name="Updates")
+            fig = px.bar(y, x="year", y="Updates", color="Type", title="Posting updates per year",
+                         color_discrete_map={"Mandatory (M)": NAVY, "Non-mandatory": "#73b3e7"})
+            fig.update_layout(**PLOT, legend_title=None, xaxis=dict(dtick=1))
+            st.plotly_chart(fig, width="stretch")
+    with c2, st.container(border=True):
+        if not hh.empty:
+            j = hh.groupby("Jurisdiction").size().reset_index(name="Updates").sort_values("Updates")
+            fig = px.bar(j, x="Updates", y="Jurisdiction", orientation="h", title="Most active jurisdictions",
+                         color_discrete_sequence=[BLUE])
+            fig.update_layout(**PLOT)
+            st.plotly_chart(fig, width="stretch")
+    c3, c4 = st.columns([3, 2])
+    with c3, st.container(border=True):
+        if not hh.empty:
+            months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+            m = hh.dropna(subset=["month"]).groupby(["year", "month"]).size().reset_index(name="n")
+            piv = m.pivot(index="year", columns="month", values="n").reindex(columns=months).fillna(0)
+            fig = px.imshow(piv, color_continuous_scale=["#f0f0f0", "#73b3e7", NAVY], aspect="auto",
+                            title="When updates land (month × year)", labels=dict(color="Updates"))
+            fig.update_layout(**PLOT)
+            st.plotly_chart(fig, width="stretch")
+    with c4, st.container(border=True):
+        hc = src[src.jurisdiction.isin(sel)].link_health.value_counts().reset_index()
+        hc.columns = ["Health", "Links"]
+        fig = px.pie(hc, names="Health", values="Links", hole=.55, title="Official link health",
+                     color="Health", color_discrete_map=HEALTH_COLORS)
+        fig.update_layout(**PLOT, legend=dict(orientation="h", y=-0.15))
+        st.plotly_chart(fig, width="stretch")
+    with st.container(border=True):
+        st.markdown("#### Latest updates")
+        if not hh.empty:
+            for _, r in hh.sort_values("date", ascending=False).head(8).iterrows():
+                tag = pill("M", NAVY) if r["update_type"] == "M" else pill("Non", GRAY)
+                st.markdown(f"{tag} **{r['posting']}** · {r['Jurisdiction']} · <span class='muted'>{str(r['date'])[:10]}</span>"
+                            f"<br><span class='muted'>{r['summary'] or ''}</span>", unsafe_allow_html=True)
+            st.caption("History imported from the Labor Law Center update log; new items appear after human QC approval.")
+
+
+def page_viewer():
+    banner("Poster Viewer", "See the posting, its official source and the issuing agency's site")
+    c1, c2 = st.columns(2)
+    j = c1.selectbox("Jurisdiction", list(JNAME), index=1, format_func=lambda c: JNAME[c], key="vj")
+    posts = db.q("""SELECT p.*, s.url, s.link_health, s.source_class, s.original_url, a.name AS agency, a.main_url, a.contact
+                    FROM postings p JOIN posting_sources s ON s.posting_id=p.id LEFT JOIN agencies a ON a.id=p.agency_id
+                    WHERE p.jurisdiction=? ORDER BY p.requirement, p.name""", (j,))
+    lab = {p["id"]: p["name"] for p in posts}
+    default = next((p["id"] for p in posts if p["name"] == "Minimum Wage"), posts[0]["id"])
+    pid = c2.selectbox("Posting", list(lab), index=list(lab).index(default), format_func=lambda i: lab.get(i, str(i)), key="vp")
+    p = next(x for x in posts if x["id"] == pid)
+    v = db.current_version(pid)
+    pending = db.q("SELECT id FROM versions WHERE posting_id=? AND approval='pending'", (pid,))
+    left, right = st.columns([1, 2])
+    with left:
+        with st.container(border=True):
+            st.markdown(f"### {p['name']}")
+            st.markdown(pill(p["requirement"].capitalize(), NAVY if p["requirement"] == "required" else GRAY) +
+                        pill(p["link_health"], HEALTH_COLORS.get(p["link_health"], GRAY)) +
+                        (pill("Pending review", GOLD) if pending else ""), unsafe_allow_html=True)
+            if p["condition_reason"]:
+                st.caption(p["condition_reason"])
+            st.markdown(f"**Agency:** {p['agency'] or '—'}  \n**Contact:** {p['contact'] or 'not on file'}  \n"
+                        f"**Source class:** {p['source_class'] or '—'}  \n**Statute:** {p['statute'] or 'not recorded yet'}")
+            if v:
+                st.markdown(f"**Current version:** v{v['version_number']}  \n**Revision:** {v['revision_date'] or 'unknown'} "
+                            f"_(basis: {v['revision_basis']})_  \n**Effective:** {v['effective_date'] or '—'}")
+        with st.container(border=True):
+            if p["url"]:
+                st.link_button("📄 Open official poster", p["url"], width="stretch", type="primary")
+            if p["main_url"]:
+                st.link_button("🏛️ Open agency site", p["main_url"], width="stretch")
+    with right:
+        canada = j.startswith("CA-")
+        tabs = st.tabs(["Live preview", "Archived copy", "Version history"])
+        with tabs[0]:
+            if p["url"]:
+                components.iframe(p["url"], height=620, scrolling=True)
+                st.caption("If this area stays blank, the agency's site blocks embedding. Use **Open official poster**.")
+            else:
+                st.info("No official link on file. This item is in the research queue.")
+        with tabs[1]:
+            if canada:
+                st.info("Canadian posters are shown as official links only (Crown copyright).")
+            elif v and v.get("file_path") and os.path.exists(v["file_path"]):
+                with open(v["file_path"], "rb") as f:
+                    data = f.read()
+                st.download_button("Download archived file", data, file_name=os.path.basename(v["file_path"]))
+                if v["extracted_text"]:
+                    st.text_area("Archived text", v["extracted_text"][:6000], height=480)
+            else:
+                st.caption("No archived copy yet. Copies are stored the first time the monitor reads this file.")
+        with tabs[2]:
+            for vv in db.q("SELECT * FROM versions WHERE posting_id=? ORDER BY version_number DESC", (pid,)):
+                with st.container(border=True):
+                    status = "Pending review" if vv["approval"] == "pending" else vv["approval"].capitalize()
+                    st.markdown(f"**v{vv['version_number']}** · {status} · revision {vv['revision_date'] or 'unknown'} "
+                                f"({vv['revision_basis']}) · [source]({vv['url']})")
+                    ch = db.q("SELECT * FROM changes WHERE version_id=?", (vv["id"],))
+                    if ch:
+                        st.markdown(f"_{ch[0]['summary']}_")
+    disclaimer()
 
 
 # ================================================================== RESEARCH
-def research():
-    tabs = st.tabs(["Health board", "Human action queue", "QC queue", "Rules queue",
-                    "Updates & audits", "Agent activity log"])
+def page_health():
+    banner("Link Health", "Steps 1–2: direct HTTP check of every official source (no Tavily credits)")
+    df = sources_df()
+    c1, c2 = st.columns([3, 1])
+    js = c1.multiselect("Jurisdictions to check", list(JNAME), default=["US-CA"], format_func=lambda c: JNAME[c])
+    c2.write("")
+    if c2.button("▶ Run health check", type="primary", width="stretch"):
+        ids = sources_df(js)["source_id"].tolist()
+        with st.spinner(f"Checking {len(ids)} official links…"):
+            res = agents.check_many(ids)
+        st.toast(str(pd.Series(res).value_counts().to_dict()))
+        st.rerun()
+    with st.container(border=True):
+        g = df.groupby(["jurisdiction", "link_health"]).size().reset_index(name="Links")
+        g["Jurisdiction"] = g.jurisdiction.map(JNAME)
+        fig = px.bar(g, x="Links", y="Jurisdiction", color="link_health", orientation="h",
+                     color_discrete_map=HEALTH_COLORS, title="Link health by jurisdiction")
+        fig.update_layout(**PLOT, legend_title=None, height=320)
+        st.plotly_chart(fig, width="stretch")
+    with st.container(border=True):
+        f = st.radio("Show", ["All", "Broken", "Unreachable", "Healthy", "Not checked"], horizontal=True)
+        show = df if f == "All" else df[df.link_health.str.startswith(f)]
+        st.dataframe(show[["jurisdiction", "name", "link_health", "last_http_status", "url"]], hide_index=True, width="stretch",
+                     column_config={"url": st.column_config.LinkColumn("Official URL")}, height=380)
 
-    # ---- Health board
-    with tabs[0]:
-        df = sources_df()
-        st.subheader("Link health by jurisdiction")
-        pv = df.pivot_table(index="jurisdiction", columns="link_health", values="source_id", aggfunc="count", fill_value=0)
-        pv = pv[[c for c in HEALTH_ORDER if c in pv.columns]]
-        st.dataframe(pv, width='stretch')
-        c1, c2 = st.columns([2, 1])
-        with c1:
-            js = st.multiselect("Jurisdictions to check", list(JNAME), default=["US-CA"], format_func=lambda c: JNAME[c])
-        with c2:
-            st.write("")
-            if st.button("▶ Run link health check (steps 1–2, direct HTTP)", type="primary"):
-                ids = sources_df(js)["source_id"].tolist()
-                with st.spinner(f"Checking {len(ids)} links…"):
-                    res = agents.check_many(ids)
-                st.success(pd.Series(res).value_counts().to_dict())
-                st.rerun()
-        st.markdown("#### Recover a link (steps 3–8: Tavily Map → official search → lead search → Wayback → Claude scoring)")
-        bad = df[df.link_health.isin(["Broken", "Unreachable", "Needs human action"])]
-        if bad.empty:
-            st.info("No broken links yet. Run the health check first.")
-        else:
-            opts = bad.source_id.tolist()
-            lab = {r.source_id: f"[{r.jurisdiction}] {r['name']} — {r.link_health}" for _, r in bad.iterrows()}
-            pick = st.selectbox("Broken / unreachable link", opts, format_func=lambda i: lab.get(i, str(i)), key="recpick")
-            if st.button("🛠 Run recovery on this link"):
-                with st.spinner("Running Tavily + Claude recovery…"):
-                    outcome, url = agents.recover(int(pick))
-                st.success(f"{outcome}: {url or '—'}")
-            with st.expander("Recovery log", expanded=True):
-                recovery_log(int(pick))
-        st.markdown("#### All sources")
-        jf = st.multiselect("Filter", list(JNAME), default=[], format_func=lambda c: JNAME[c], key="flt")
-        show = sources_df(jf or None)
-        st.dataframe(show[["jurisdiction", "name", "link_health", "last_http_status", "source_class", "url", "last_checked"]],
-                     width='stretch', hide_index=True)
 
-    # ---- Human action queue
-    with tabs[1]:
-        rows = db.q("""SELECT s.*, p.name, p.jurisdiction, a.name AS agency, a.contact, a.main_url
-                       FROM posting_sources s JOIN postings p ON p.id=s.posting_id LEFT JOIN agencies a ON a.id=p.agency_id
-                       WHERE s.link_health IN ('Needs human action','Unreachable') ORDER BY p.jurisdiction""")
-        st.subheader(f"Needs human action ({len(rows)})")
+def page_recovery():
+    banner("Link Recovery Agent", "Tavily Map → official-domain Search → lead Search → Wayback → Claude match scoring")
+    df = sources_df()
+    bad = df[df.link_health.isin(["Broken", "Unreachable", "Needs human action", "Auto-updated, pending QC", "Healthy (moved)"])]
+    if bad.empty:
+        st.info("No broken links yet. Run the health check on the Link health page first.")
+        return
+    lab = {r.source_id: f"[{r.jurisdiction}] {r['name']} — {r.link_health}" for _, r in bad.iterrows()}
+    opts = list(lab)
+    default = next((i for i in opts if "Workplace Discrimination" in lab[i]), opts[0])
+    c1, c2 = st.columns([3, 1])
+    pick = c1.selectbox("Link", opts, index=opts.index(default), format_func=lambda i: lab.get(i, str(i)), key="recpick")
+    c2.write("")
+    if c2.button("🛠 Run recovery", type="primary", width="stretch"):
+        with st.spinner("Tavily is searching official sources; Claude is scoring candidates…"):
+            outcome, url = agents.recover(int(pick))
+        st.toast(outcome)
+        st.rerun()
+    row = df[df.source_id == pick].iloc[0]
+    with st.container(border=True):
+        a, b = st.columns(2)
+        a.markdown(f"**Original (2022):** {row.original_url or 'none on file'}")
+        b.markdown(f"**Current:** {row.url or '—'}  \n{pill(row.link_health, HEALTH_COLORS.get(row.link_health, GRAY))}",
+                   unsafe_allow_html=True)
+    st.markdown("#### Recovery log")
+    recovery_timeline(int(pick))
+
+
+def page_actions():
+    banner("Action Queue", "Items the agents could not confirm from an official source, and link updates awaiting QC")
+    reviewer = st.session_state.reviewer
+    rows = db.q("""SELECT s.*, p.name, p.jurisdiction, a.name AS agency, a.contact, a.main_url
+                   FROM posting_sources s JOIN postings p ON p.id=s.posting_id LEFT JOIN agencies a ON a.id=p.agency_id
+                   WHERE s.link_health IN ('Needs human action','Unreachable') ORDER BY p.jurisdiction""")
+    lk = db.q("""SELECT s.*, p.name, p.jurisdiction FROM posting_sources s JOIN postings p ON p.id=s.posting_id
+                 WHERE s.link_health='Auto-updated, pending QC'""")
+    kpis([("Needs human action", sum(r["link_health"] == "Needs human action" for r in rows), RED),
+          ("Unreachable (retrying)", sum(r["link_health"] == "Unreachable" for r in rows), "#e66f0e"),
+          ("Link updates to QC", len(lk), GOLD)])
+    st.write("")
+    t1, t2 = st.tabs(["Link updates to approve", "Needs human action"])
+    with t1:
+        if not lk:
+            st.caption("Nothing waiting.")
+        for r in lk:
+            with st.container(border=True):
+                st.markdown(f"**[{r['jurisdiction']}] {r['name']}**")
+                st.markdown(f"Old: {r['original_url']}  \nNew: [{r['url']}]({r['url']})")
+                a, b, _ = st.columns([1, 1, 3])
+                if a.button("✅ Approve", key=f"la{r['id']}", type="primary"):
+                    agents.set_health(r["id"], "Healthy (moved)", "QC", cls="official")
+                    db.log_recovery(r["id"], "Human QC", f"Approved by {reviewer}", r["url"], "Healthy (moved)")
+                    db.log_agent("Human", "approve link", r["name"], r["jurisdiction"], reviewer)
+                    st.rerun()
+                if b.button("Reject", key=f"lr{r['id']}"):
+                    agents.set_health(r["id"], "Needs human action")
+                    st.rerun()
+    with t2:
+        if not rows:
+            st.caption("Nothing waiting.")
         for r in rows:
             with st.expander(f"[{r['jurisdiction']}] {r['name']} — {r['link_health']}"):
-                st.write(f"**Agency:** {r['agency'] or 'unknown'} · **Contact:** {r['contact'] or 'not on file'} · {r['main_url'] or ''}")
-                st.write(f"**Original URL:** {r['original_url'] or 'none'}")
-                recovery_log(r["id"])
-                new = st.text_input("Set URL", key=f"u{r['id']}")
+                st.markdown(f"**Agency:** {r['agency'] or 'unknown'} · **Contact:** {r['contact'] or 'not on file'}  \n"
+                            f"**Agency site:** {r['main_url'] or '—'}  \n**Original URL:** {r['original_url'] or 'none'}")
+                new = st.text_input("Official URL", key=f"u{r['id']}")
                 b1, b2, b3 = st.columns(3)
                 if b1.button("Set URL", key=f"s{r['id']}") and new:
                     if agents.approved_for(new, r["jurisdiction"]):
@@ -134,138 +354,17 @@ def research():
                         db.log_recovery(r["id"], "Human", f"{reviewer} set URL", new, "Healthy (moved)")
                         st.rerun()
                     else:
-                        st.error(f"{db.domain_of(new)} is not an approved domain. Approve it first (only if it is the agency's own domain).")
-                if b2.button("Approve domain of URL", key=f"d{r['id']}") and new:
+                        st.error(f"{db.domain_of(new)} is not an approved agency domain.")
+                if b2.button("Approve domain", key=f"d{r['id']}") and new:
                     db.x("INSERT OR IGNORE INTO approved_domains VALUES(?,?,?,?,?)",
                          (db.domain_of(new), r["jurisdiction"], None, reviewer, db.now()[:10]))
-                    db.log_agent("Human", "approve domain", db.domain_of(new), r["jurisdiction"], reviewer)
                     st.success(f"Approved {db.domain_of(new)}")
                 if b3.button("Mark discontinued", key=f"x{r['id']}"):
                     db.x("UPDATE postings SET status='Discontinued' WHERE id=?", (r["posting_id"],))
                     agents.set_health(r["id"], "Discontinued")
                     st.rerun()
-        flags = db.q("SELECT f.*, p.name FROM customer_flags f JOIN postings p ON p.id=f.posting_id WHERE f.status='open'")
-        if flags:
-            st.subheader("Customer flags")
-            st.dataframe(pd.DataFrame(flags), hide_index=True)
-
-    # ---- QC queue
-    with tabs[2]:
-        st.subheader("Detect a change")
-        allp = db.q("SELECT p.id, p.jurisdiction, p.name FROM postings p JOIN versions v ON v.posting_id=p.id GROUP BY p.id")
-        lab = {p["id"]: f"[{p['jurisdiction']}] {p['name']}" for p in allp}
-        default = next((p["id"] for p in allp if p["jurisdiction"] == "US-CA" and p["name"] == "Minimum Wage"), allp[0]["id"])
-        c1, c2 = st.columns([3, 1])
-        pid = c1.selectbox("Posting to check", list(lab), index=list(lab).index(default), format_func=lambda i: lab.get(i, str(i)), key="qcpick")
-        if c2.button("🔍 Check for new version", type="primary"):
-            with st.spinner("Archiving old file, searching official domains, comparing with Claude…"):
-                res = agents.detect_change(int(pid))
-            st.info(res)
-
-        st.subheader("Link updates pending QC")
-        lk = db.q("""SELECT s.*, p.name, p.jurisdiction FROM posting_sources s JOIN postings p ON p.id=s.posting_id
-                     WHERE s.link_health='Auto-updated, pending QC'""")
-        for r in lk:
-            with st.expander(f"[{r['jurisdiction']}] {r['name']}"):
-                st.write(f"Old: {r['original_url']}  \nNew: {r['url']}")
-                recovery_log(r["id"])
-                a, b = st.columns(2)
-                if a.button("Approve link", key=f"la{r['id']}"):
-                    agents.set_health(r["id"], "Healthy (moved)", "QC", cls="official")
-                    db.log_recovery(r["id"], "Human QC", f"Approved by {reviewer}", r["url"], "Healthy (moved)")
-                    st.rerun()
-                if b.button("Reject", key=f"lr{r['id']}"):
-                    agents.set_health(r["id"], "Needs human action")
-                    st.rerun()
-
-        st.subheader("Content changes pending QC")
-        ch = db.q("""SELECT c.*, v.posting_id, v.url, v.extracted_text, v.revision_date, v.revision_basis, v.effective_date,
-                     v.previous_version, p.name, p.jurisdiction FROM changes c JOIN versions v ON v.id=c.version_id
-                     JOIN postings p ON p.id=v.posting_id WHERE c.review_status='Pending QC'
-                     ORDER BY (c.update_type='M') DESC, COALESCE(v.effective_date,'9999'), c.ai_confidence""")
-        if not ch:
-            st.caption("Queue empty.")
-        hi_non = [c for c in ch if c["update_type"] == "Non" and (c["ai_confidence"] or 0) >= 0.85]
-        if hi_non and st.button(f"Batch-approve {len(hi_non)} high-confidence Non changes"):
-            for c in hi_non:
-                approve_change(c, reviewer, "batch approved")
-            st.rerun()
-        for c in ch:
-            prev = db.q("SELECT * FROM versions WHERE id=?", (c["previous_version"],))[0]
-            with st.expander(f"{'🔴 M' if c['update_type'] == 'M' else '⚪ Non'} · [{c['jurisdiction']}] {c['name']} · "
-                             f"confidence {c['ai_confidence']}", expanded=True):
-                st.markdown(f"**Summary:** {c['summary']}  \n**Type:** {c['change_type']} · **Update:** {c['update_type']}")
-                st.markdown(f"**Plain-language explanation:** {c['explanation']}")
-                st.write(f"Revision: {c['revision_date'] or '—'} (basis: {c['revision_basis']}) · Effective: {c['effective_date'] or '—'}")
-                l, r = st.columns(2)
-                l.markdown(f"**Previous (v{prev['version_number']})** · [{prev['url']}]({prev['url']})")
-                l.text_area("old", (prev["extracted_text"] or "")[:6000], height=260, key=f"o{c['id']}", label_visibility="collapsed")
-                r.markdown(f"**New** · [{c['url']}]({c['url']})")
-                r.text_area("new", (c["extracted_text"] or "")[:6000], height=260, key=f"n{c['id']}", label_visibility="collapsed")
-                cl = json.loads(c["details"] or "[]")
-                if cl:
-                    st.markdown("**Clause-by-clause (Claude)**")
-                    st.dataframe(pd.DataFrame(cl), hide_index=True, width='stretch')
-                with st.expander("Text diff"):
-                    st.code(agents.text_diff(prev["extracted_text"], c["extracted_text"])[:8000] or "no line-level diff", language="diff")
-                rev = json.loads(c["ai_review"] or "{}")
-                st.markdown("**AI review**")
-                for k in rev.get("checks", []):
-                    st.write(("✅ " if k["pass"] else "⚠️ ") + f"{k['check']} — {k['detail']}")
-                if rev.get("open_questions"):
-                    st.write("Open questions: " + "; ".join(q for q in rev["open_questions"] if q))
-                st.markdown("**Human QC checklist**")
-                k1 = st.checkbox("Link opens and is official", key=f"k1{c['id']}")
-                k2 = st.checkbox("Date and its basis are correct", key=f"k2{c['id']}")
-                k3 = st.checkbox("Summary matches the document", key=f"k3{c['id']}")
-                k4 = st.checkbox("Required / conditional / optional is correct", key=f"k4{c['id']}")
-                note = st.text_input("Note", key=f"nt{c['id']}")
-                a, b = st.columns(2)
-                if a.button("✅ Approve", key=f"ap{c['id']}", disabled=not (k1 and k2 and k3 and k4)):
-                    approve_change(c, reviewer, note)
-                    st.rerun()
-                if b.button("❌ Reject", key=f"rj{c['id']}"):
-                    db.x("UPDATE changes SET review_status='Rejected', reviewer=?, reviewed_date=?, review_note=? WHERE id=?",
-                         (reviewer, db.now(), note, c["id"]))
-                    db.x("UPDATE versions SET approval='rejected' WHERE id=?", (c["version_id"],))
-                    st.rerun()
-
-    # ---- Rules queue
-    with tabs[3]:
-        st.subheader("Applicability rules")
-        allp = db.q("SELECT id, jurisdiction, name FROM postings ORDER BY jurisdiction, id")
-        lab = {p["id"]: f"[{p['jurisdiction']}] {p['name']}" for p in allp}
-        pid = st.selectbox("Posting for rule", list(lab), format_func=lambda i: lab.get(i, str(i)), key="rp")
-        if st.button("🧠 Draft rule with Claude (from official sources via Tavily)"):
-            with st.spinner("Researching official sources…"):
-                agents.draft_rule(int(pid))
-            st.rerun()
-        for r in db.q("""SELECT r.*, p.name, p.jurisdiction FROM applicability_rules r JOIN postings p ON p.id=r.posting_id
-                         ORDER BY r.id DESC"""):
-            with st.expander(f"{r['status']} · [{r['jurisdiction']}] {r['name']}"):
-                st.json(json.loads(r["conditions"] or "{}"))
-                if r["status"] == "Pending approval":
-                    a, b = st.columns(2)
-                    if a.button("Approve rule", key=f"ra{r['id']}"):
-                        db.x("UPDATE applicability_rules SET status='Approved', approved_by=? WHERE id=?", (reviewer, r["id"]))
-                        st.rerun()
-                    if b.button("Reject rule", key=f"rr{r['id']}"):
-                        db.x("UPDATE applicability_rules SET status='Rejected', approved_by=? WHERE id=?", (reviewer, r["id"]))
-                        st.rerun()
-
-    # ---- Updates & audits
-    with tabs[4]:
-        st.subheader("Upcoming updates")
-        st.dataframe(pd.DataFrame(db.q("SELECT * FROM upcoming_updates")), hide_index=True, width='stretch')
-        st.subheader("Annual audits")
-        st.dataframe(pd.DataFrame(db.q("SELECT * FROM audits")), hide_index=True, width='stretch')
-        st.subheader("Approved domains")
-        st.dataframe(pd.DataFrame(db.q("SELECT * FROM approved_domains ORDER BY jurisdiction")), hide_index=True, width='stretch')
-
-    # ---- Agent log
-    with tabs[5]:
-        st.subheader("Every Tavily and Claude call")
-        st.dataframe(pd.DataFrame(db.q("SELECT * FROM agent_log ORDER BY id DESC")), hide_index=True, width='stretch')
+                st.markdown("**Recovery log**")
+                recovery_timeline(r["id"])
 
 
 def approve_change(c, reviewer, note):
@@ -276,7 +375,127 @@ def approve_change(c, reviewer, note):
     db.log_agent("Human", "QC approve change", c["name"], c["jurisdiction"], f"{reviewer}: {note}")
 
 
-# ================================================================== CUSTOMER
+def page_changes():
+    banner("Change Review", "Detect a new version → Claude compares clause by clause → AI review → human QC")
+    reviewer = st.session_state.reviewer
+    allp = db.q("SELECT p.id, p.jurisdiction, p.name FROM postings p JOIN versions v ON v.posting_id=p.id GROUP BY p.id")
+    lab = {p["id"]: f"[{p['jurisdiction']}] {p['name']}" for p in allp}
+    default = next((p["id"] for p in allp if p["jurisdiction"] == "US-CA" and p["name"] == "Minimum Wage"), allp[0]["id"])
+    with st.container(border=True):
+        c1, c2 = st.columns([3, 1])
+        pid = c1.selectbox("Posting to monitor", list(lab), index=list(lab).index(default),
+                           format_func=lambda i: lab.get(i, str(i)), key="qcpick")
+        c2.write("")
+        if c2.button("🔍 Check for new version", type="primary", width="stretch"):
+            with st.spinner("Archiving the stored file, searching official domains, comparing with Claude…"):
+                res = agents.detect_change(int(pid))
+            st.toast(res.get("status", ""))
+            st.rerun()
+    ch = db.q("""SELECT c.*, v.posting_id, v.url, v.extracted_text, v.revision_date, v.revision_basis, v.effective_date,
+                 v.previous_version, p.name, p.jurisdiction FROM changes c JOIN versions v ON v.id=c.version_id
+                 JOIN postings p ON p.id=v.posting_id WHERE c.review_status='Pending QC'
+                 ORDER BY (c.update_type='M') DESC, COALESCE(v.effective_date,'9999'), c.ai_confidence""")
+    if not ch:
+        st.info("QC queue is empty. Run a check above.")
+        return
+    labc = {c["id"]: f"{'M' if c['update_type'] == 'M' else 'Non'} · [{c['jurisdiction']}] {c['name']}" for c in ch}
+    cid = st.radio("QC queue (mandatory first, then soonest effective date, then lowest confidence)", list(labc),
+                   format_func=lambda i: labc[i], horizontal=True)
+    c = next(x for x in ch if x["id"] == cid)
+    prev = db.q("SELECT * FROM versions WHERE id=?", (c["previous_version"],))[0]
+    t1, t2, t3, t4 = st.tabs(["Summary", "Side by side", "AI review", "Approve"])
+    with t1:
+        kpis([("Update type", c["update_type"] or "—", NAVY if c["update_type"] == "M" else GRAY),
+              ("Change type", (c["change_type"] or "—").capitalize(), BLUE),
+              ("AI confidence", f"{(c['ai_confidence'] or 0):.0%}", GOLD)])
+        with st.container(border=True):
+            st.markdown(f"#### {c['summary']}")
+            st.write(c["explanation"])
+            st.caption(f"Revision: {c['revision_date'] or '—'} (basis: {c['revision_basis']}) · Effective: {c['effective_date'] or '—'}")
+        cl = json.loads(c["details"] or "[]")
+        if cl:
+            st.dataframe(pd.DataFrame(cl), hide_index=True, width="stretch")
+    with t2:
+        l, r = st.columns(2)
+        l.markdown(f"**Previous v{prev['version_number']}** · [source]({prev['url']})")
+        l.text_area("old", (prev["extracted_text"] or "")[:6000], height=440, key=f"o{c['id']}", label_visibility="collapsed")
+        r.markdown(f"**New** · [source]({c['url']})")
+        r.text_area("new", (c["extracted_text"] or "")[:6000], height=440, key=f"n{c['id']}", label_visibility="collapsed")
+        with st.expander("Line diff"):
+            st.code(agents.text_diff(prev["extracted_text"], c["extracted_text"])[:8000] or "no line-level diff", language="diff")
+    with t3:
+        rev = json.loads(c["ai_review"] or "{}")
+        for k in rev.get("checks", []):
+            with st.container(border=True):
+                st.markdown(("✅ " if k["pass"] else "⚠️ ") + f"**{k['check']}** — {k['detail']}")
+        if rev.get("open_questions"):
+            st.markdown("**Open questions:** " + "; ".join(q for q in rev["open_questions"] if q))
+    with t4:
+        with st.container(border=True):
+            k1 = st.checkbox("Link opens and is official", key=f"k1{c['id']}")
+            k2 = st.checkbox("Date and its basis are correct", key=f"k2{c['id']}")
+            k3 = st.checkbox("Summary matches the document", key=f"k3{c['id']}")
+            k4 = st.checkbox("Required / conditional / optional is correct", key=f"k4{c['id']}")
+            note = st.text_input("Note", key=f"nt{c['id']}")
+            a, b, _ = st.columns([1, 1, 3])
+            if a.button("✅ Approve", key=f"ap{c['id']}", type="primary", disabled=not (k1 and k2 and k3 and k4)):
+                approve_change(c, reviewer, note)
+                st.toast("Approved — employers now see this version")
+                st.rerun()
+            if b.button("❌ Reject", key=f"rj{c['id']}"):
+                db.x("UPDATE changes SET review_status='Rejected', reviewer=?, reviewed_date=?, review_note=? WHERE id=?",
+                     (reviewer, db.now(), note, c["id"]))
+                db.x("UPDATE versions SET approval='rejected' WHERE id=?", (c["version_id"],))
+                st.rerun()
+
+
+def page_rules():
+    banner("Applicability Rules", "Claude drafts who-must-post rules from official text; a person approves them")
+    reviewer = st.session_state.reviewer
+    allp = db.q("SELECT id, jurisdiction, name FROM postings ORDER BY jurisdiction, id")
+    lab = {p["id"]: f"[{p['jurisdiction']}] {p['name']}" for p in allp}
+    with st.container(border=True):
+        c1, c2 = st.columns([3, 1])
+        pid = c1.selectbox("Posting", list(lab), format_func=lambda i: lab.get(i, str(i)), key="rp")
+        c2.write("")
+        if c2.button("🧠 Draft rule", type="primary", width="stretch"):
+            with st.spinner("Researching official sources…"):
+                agents.draft_rule(int(pid))
+            st.rerun()
+    for r in db.q("""SELECT r.*, p.name, p.jurisdiction FROM applicability_rules r JOIN postings p ON p.id=r.posting_id
+                     ORDER BY r.id DESC"""):
+        with st.container(border=True):
+            color = GOLD if r["status"].startswith("Pending") else (GREEN if r["status"] == "Approved" else GRAY)
+            st.markdown(f"{pill(r['status'], color)} **[{r['jurisdiction']}] {r['name']}**", unsafe_allow_html=True)
+            st.json(json.loads(r["conditions"] or "{}"), expanded=False)
+            if r["status"] == "Pending approval":
+                a, b, _ = st.columns([1, 1, 3])
+                if a.button("Approve", key=f"ra{r['id']}", type="primary"):
+                    db.x("UPDATE applicability_rules SET status='Approved', approved_by=? WHERE id=?", (reviewer, r["id"]))
+                    st.rerun()
+                if b.button("Reject", key=f"rr{r['id']}"):
+                    db.x("UPDATE applicability_rules SET status='Rejected', approved_by=? WHERE id=?", (reviewer, r["id"]))
+                    st.rerun()
+
+
+def page_log():
+    banner("Agent Activity Log", "Every Tavily and Claude call, with time, query, domains and result")
+    log = pd.DataFrame(db.q("SELECT * FROM agent_log ORDER BY id DESC"))
+    if log.empty:
+        st.info("No agent calls yet.")
+    else:
+        kpis([("Tavily calls", int((log.tool == "Tavily").sum()), BLUE), ("Claude calls", int((log.tool == "Claude").sum()), NAVY),
+              ("Human actions", int((log.tool == "Human").sum()), GREEN)])
+        st.write("")
+        st.dataframe(log, hide_index=True, width="stretch", height=520)
+    with st.expander("Admin"):
+        st.dataframe(pd.DataFrame(db.q("SELECT * FROM approved_domains ORDER BY jurisdiction")), hide_index=True, width="stretch")
+        if st.button("Reset demo data (re-import seed files)"):
+            seed.run()
+            st.rerun()
+
+
+# ================================================================== EMPLOYER
 def requirements(loc):
     juris = ["US-FED", loc["state"]]
     rows = db.q(f"""SELECT p.*, j.name AS jname, s.url, s.link_health, s.source_class FROM postings p
@@ -299,153 +518,150 @@ def requirements(loc):
                 r["bucket"], r["why"] = "Not applicable", f"Approved rule: applies at {int(me)}+ employees"
             if rule.get("federal_contractor_only"):
                 r["bucket"], r["why"] = "Conditional", "Approved rule: federal contractors only"
-        if r["bucket"] == "Conditional" and r["industry_tags"] and loc["industry"] in r["industry_tags"]:
-            r["why"] += " — ⭐ matches your industry"
+        r["match"] = bool(r["bucket"] == "Conditional" and r["industry_tags"] and loc["industry"] in r["industry_tags"])
         out.append(r)
     return out
 
 
 def link_md(r):
     if r["link_health"] in ("Healthy", "Healthy (moved)", "Not checked") and r["url"]:
-        return f"[official link]({r['url']})"
+        return f"[Official link]({r['url']})"
     if r["link_health"] == "Auto-updated, pending QC":
-        return "link pending review"
-    return "official link under review"
+        return "Link pending review"
+    return "Official link under review"
 
 
-def customer():
+def location_picker():
     locs = db.q("SELECT * FROM locations")
-    tabs = st.tabs(["Requirements & checklist", "Poster detail", "Ask a question", "Changes feed",
-                    "Remote workers (e-poster)", "Locations"])
-    loc_lab = {l["id"]: f"{l['name']} — {l['city']} {l['zip']} · {l['headcount']} employees · {l['industry']}" for l in locs}
-    loc_id = st.sidebar.selectbox("Location", list(loc_lab), format_func=lambda i: loc_lab[i])
-    loc = next(l for l in locs if l["id"] == loc_id)
+    lab = {l["id"]: f"{l['name']} · {l['zip']}" for l in locs}
+    lid = st.selectbox("Location", list(lab), format_func=lambda i: lab.get(i, str(i)), key="locsel")
+    return next(l for l in locs if l["id"] == lid)
+
+
+def page_my_postings():
+    banner("My Required Postings", "What your location must display, with official links and version status")
+    loc = location_picker()
     reqs = requirements(loc)
-
-    with tabs[0]:
-        st.subheader(f"Required postings for {loc['city']}, CA {loc['zip']}")
-        st.caption("Federal + California. City/county: no Aliso Viejo or Orange County local postings on file.")
-        disclaimer()
-        for bucket in ["Required", "Conditional", "Optional", "Not applicable"]:
-            items = [r for r in reqs if r["bucket"] == bucket]
-            if not items:
-                continue
-            st.markdown(f"### {bucket} ({len(items)})")
+    done = {c["posting_id"]: c for c in db.q("SELECT * FROM checklist_items WHERE location_id=?", (loc["id"],))}
+    req = [r for r in reqs if r["bucket"] == "Required"]
+    shown = sum(1 for r in req if r["id"] in done and done[r["id"]]["version_id"] == r["version_id"])
+    kpis([("Location", loc["city"], BLUE), ("Employees", loc["headcount"], BLUE),
+          ("Required postings", len(req), NAVY), ("Displayed", f"{shown}/{len(req)}", GREEN),
+          ("New versions pending", sum(r["pending"] for r in reqs), GOLD)])
+    st.write("")
+    st.caption(f"Federal + California · industry: {loc['industry']} · no Aliso Viejo / Orange County local postings on file.")
+    tabs = st.tabs([f"Required ({len(req)})", f"Conditional ({sum(r['bucket'] == 'Conditional' for r in reqs)})",
+                    f"Optional ({sum(r['bucket'] == 'Optional' for r in reqs)})"])
+    for tab, bucket in zip(tabs, ["Required", "Conditional", "Optional"]):
+        with tab:
+            items = sorted([r for r in reqs if r["bucket"] == bucket], key=lambda r: (not r["match"], r["jname"] != "California"))
             for r in items:
-                ck = db.q("SELECT * FROM checklist_items WHERE location_id=? AND posting_id=?", (loc_id, r["id"]))
-                c1, c2 = st.columns([5, 1])
-                stale = ck and ck[0]["version_id"] != r["version_id"]
-                c1.markdown(f"**{r['name']}** · {r['jname']}" + (f" — _{r['why']}_" if r["why"] else "") +
-                            f"  \nRevision {r['revision_date'] or 'unknown'} (basis: {r['revision_basis'] or 'unknown'}) · "
-                            f"source: {r['source_class'] or '—'} · {link_md(r)}" +
-                            (" · 🕒 **Pending review** (new version detected)" if r["pending"] else "") +
-                            (" · ⚠️ **Version changed since you marked it displayed**" if stale else ""))
-                done = c2.checkbox("Displayed", value=bool(ck and ck[0]["displayed"] and not stale), key=f"ck{loc_id}_{r['id']}")
-                if done and not (ck and ck[0]["displayed"] and not stale):
-                    db.x("DELETE FROM checklist_items WHERE location_id=? AND posting_id=?", (loc_id, r["id"]))
-                    db.x("INSERT INTO checklist_items(location_id,posting_id,version_id,displayed,date,confirmed_by) VALUES(?,?,?,?,?,?)",
-                         (loc_id, r["id"], r["version_id"], 1, db.now()[:10], "HR"))
-        disclaimer()
+                with st.container(border=True):
+                    c1, c2 = st.columns([5, 1])
+                    stale = r["id"] in done and done[r["id"]]["version_id"] != r["version_id"]
+                    tags = pill(r["jname"], NAVY if r["jurisdiction"] == "US-FED" else BLUE)
+                    if r["match"]:
+                        tags += pill("Matches your industry", GREEN)
+                    if r["pending"]:
+                        tags += pill("New version pending review", GOLD)
+                    if stale:
+                        tags += pill("Version changed since you displayed it", RED)
+                    c1.markdown(f"{tags}<br>**{r['name']}**" + (f"<br><span class='muted'>{r['why']}</span>" if r["why"] else ""),
+                                unsafe_allow_html=True)
+                    c1.caption(f"Revision {r['revision_date'] or 'unknown'} ({r['revision_basis'] or 'unknown'}) · "
+                               f"source: {r['source_class'] or '—'} · {link_md(r)}")
+                    is_done = r["id"] in done and not stale
+                    val = c2.checkbox("Displayed", value=is_done, key=f"ck{loc['id']}_{r['id']}")
+                    if val and not is_done:
+                        db.x("DELETE FROM checklist_items WHERE location_id=? AND posting_id=?", (loc["id"], r["id"]))
+                        db.x("INSERT INTO checklist_items(location_id,posting_id,version_id,displayed,date,confirmed_by) VALUES(?,?,?,?,?,?)",
+                             (loc["id"], r["id"], r["version_id"], 1, db.now()[:10], "HR"))
+                        st.rerun()
+    disclaimer()
 
-    with tabs[1]:
-        lab = {r["id"]: f"[{r['jname']}] {r['name']}" for r in reqs}
-        default = next((r["id"] for r in reqs if r["name"] == "Minimum Wage"), reqs[0]["id"])
-        pid = st.selectbox("Poster", list(lab), index=list(lab).index(default), format_func=lambda i: lab.get(i, str(i)), key="custpick")
-        r = next(x for x in reqs if x["id"] == pid)
-        st.subheader(r["name"])
-        ag = db.q("SELECT * FROM agencies WHERE id=?", (r["agency_id"],))
-        st.write(f"**Jurisdiction:** {r['jname']} · **Agency:** {ag[0]['name'] if ag else '—'} · **Requirement:** {r['bucket']} "
-                 f"{('(' + r['why'] + ')') if r['why'] else ''}  \n**Statute:** {r['statute'] or 'not recorded yet'} · "
-                 f"**Source class:** {r['source_class'] or '—'} · {link_md(r)}")
-        vers = db.q("SELECT * FROM versions WHERE posting_id=? ORDER BY version_number", (pid,))
-        st.markdown("**Version timeline**")
-        st.dataframe(pd.DataFrame([{"version": v["version_number"], "status": "Pending review" if v["approval"] == "pending" else v["approval"],
-                                    "revision date": v["revision_date"], "basis": v["revision_basis"],
-                                    "effective": v["effective_date"], "url": v["url"]} for v in vers]), hide_index=True, width='stretch')
-        appr = [v for v in vers if v["approval"] == "approved"]
-        cur = appr[-1] if appr else None
-        canada = r["jurisdiction"].startswith("CA-")
-        if cur and cur["file_path"] and os.path.exists(cur["file_path"]) and not canada:
-            with open(cur["file_path"], "rb") as f:
-                st.download_button("Download archived current file", f.read(), file_name=os.path.basename(cur["file_path"]))
-        ch = db.q("""SELECT c.* FROM changes c JOIN versions v ON v.id=c.version_id WHERE v.posting_id=? AND c.review_status='Approved'
-                     ORDER BY c.id DESC""", (pid,))
-        if ch:
-            st.markdown(f"**What changed:** {ch[0]['summary']}  \n{ch[0]['explanation']}")
-            if len(appr) >= 2:
-                a, b = st.columns(2)
-                a.text_area(f"v{appr[-2]['version_number']}", (appr[-2]["extracted_text"] or "")[:5000], height=240)
-                b.text_area(f"v{appr[-1]['version_number']} (current)", (appr[-1]["extracted_text"] or "")[:5000], height=240)
-        elif any(v["approval"] == "pending" for v in vers):
-            st.info("🕒 A new version is pending review by our compliance team.")
-        fl = st.text_input("Something wrong or missing? Tell us")
-        if st.button("Flag for review") and fl:
-            db.x("INSERT INTO customer_flags(location_id,posting_id,note,ts,status) VALUES(?,?,?,?,?)", (loc_id, pid, fl, db.now(), "open"))
-            st.success("Sent to the research team.")
-        disclaimer()
 
-    with tabs[2]:
-        st.subheader("Ask about your postings")
-        qn = st.text_input("Question", "Do I need to post a minimum wage notice at my Aliso Viejo restaurant, and which version is current?")
-        if st.button("Ask", type="primary"):
-            records = [r for r in reqs if r["version_id"]]
-            with st.spinner("Checking approved records first…"):
-                ans = agents.answer(qn, loc, records)
-            if ans["mode"] != "approved records":
-                st.warning("From live official sources, not yet reviewed.")
+def page_ask():
+    banner("Ask a Compliance Question", "Answers from approved records first; live official sources only when needed")
+    loc = location_picker()
+    reqs = requirements(loc)
+    with st.container(border=True):
+        qn = st.text_area("Your question", "Do I need to post a minimum wage notice at my Aliso Viejo restaurant, "
+                                           "and which version is current?", height=80)
+        go = st.button("Ask", type="primary")
+    if go:
+        with st.spinner("Checking approved records…"):
+            st.session_state.last_answer = agents.answer(qn, loc, [r for r in reqs if r["version_id"]])
+    ans = st.session_state.get("last_answer")
+    if ans:
+        with st.container(border=True):
+            if ans["mode"] == "approved records":
+                st.markdown(pill("From approved records", GREEN), unsafe_allow_html=True)
             else:
-                st.success("From approved records.")
+                st.markdown(pill("From live official sources, not yet reviewed", GOLD), unsafe_allow_html=True)
             st.markdown(ans["answer"])
+        with st.container(border=True):
             st.markdown("**Citations**")
             for c in ans["cited"]:
                 if "jname" in c:
-                    st.write(f"- {c['jname']} · {c['name']} · statute: {c['statute'] or 'not recorded'} · v{c['version_number']} · "
-                             f"revision {c['revision_date']} ({c['revision_basis']}) · {c['url']}")
+                    st.markdown(f"- {c['jname']} · **{c['name']}** · statute: {c['statute'] or 'not recorded'} · v{c['version_number']} · "
+                                f"revision {c['revision_date']} ({c['revision_basis']}) · {c['url']}")
                 else:
-                    st.write(f"- {c['name']} {c['url']}")
-            disclaimer()
-
-    with tabs[3]:
-        st.subheader("Changes feed")
-        h = pd.DataFrame(db.q("SELECT * FROM history_changes WHERE jurisdiction IN ('US-FED','US-CA','US-VA','CA-ON')"))
-        live = db.q("""SELECT p.jurisdiction, p.name AS posting, c.summary, c.update_type, c.reviewed_date AS date FROM changes c
-                       JOIN versions v ON v.id=c.version_id JOIN postings p ON p.id=v.posting_id WHERE c.review_status='Approved'""")
-        if live:
-            st.markdown("**New (approved in this app)**")
-            st.dataframe(pd.DataFrame(live), hide_index=True, width='stretch')
-        if not h.empty:
-            a, b = st.columns(2)
-            a.markdown("Changes per year (M vs Non)")
-            a.bar_chart(h.pivot_table(index="year", columns="update_type", values="id", aggfunc="count", fill_value=0))
-            b.markdown("Changes by jurisdiction")
-            b.bar_chart(h.groupby("jurisdiction")["id"].count())
-            st.caption("Historical feed imported from the Labor Law Center update log.")
-            st.dataframe(h.sort_values("date", ascending=False)[["date", "jurisdiction", "posting", "update_type", "summary"]],
-                         hide_index=True, width='stretch')
-        disclaimer()
-
-    with tabs[4]:
-        st.subheader(f"E-poster page — {loc['name']}")
-        st.caption("Shareable list of current postings with official links, for remote employees.")
-        for r in [x for x in reqs if x["bucket"] == "Required"]:
-            st.markdown(f"- **{r['name']}** ({r['jname']}) — {link_md(r)}")
-        disclaimer()
-
-    with tabs[5]:
-        st.dataframe(pd.DataFrame(locs), hide_index=True)
-        with st.form("addloc"):
-            n = st.text_input("Name"); city = st.text_input("City"); z = st.text_input("ZIP")
-            hc = st.number_input("Employees", 1, 100000, 10); ind = st.text_input("Industry", "restaurant")
-            rem = st.checkbox("Has remote workers")
-            if st.form_submit_button("Add location (California)"):
-                db.x("""INSERT INTO locations(org_id,name,address,city,state,zip,headcount,industry,remote_workers)
-                     VALUES(1,?,?,?,?,?,?,?,?)""", (n, city, city, "US-CA", z, int(hc), ind, int(rem)))
-                st.rerun()
+                    st.markdown(f"- {c['name']} {c['url']}")
+    disclaimer()
 
 
-if role.startswith("Research"):
-    st.title("Research portal")
-    research()
-else:
-    st.title("Employer portal")
-    customer()
+def page_feed():
+    banner("Changes Feed", "Posting updates that affect your jurisdictions")
+    loc = location_picker()
+    h = history_df()
+    h = h[h.jurisdiction.isin(["US-FED", loc["state"]])] if not h.empty else h
+    if h.empty:
+        st.info("No changes yet.")
+        return
+    c1, c2 = st.columns(2)
+    with c1, st.container(border=True):
+        y = h.groupby(["year", "Type"]).size().reset_index(name="Updates")
+        fig = px.bar(y, x="year", y="Updates", color="Type", title="Updates per year",
+                     color_discrete_map={"Mandatory (M)": NAVY, "Non-mandatory": "#73b3e7"})
+        fig.update_layout(**PLOT, legend_title=None, xaxis=dict(dtick=1))
+        st.plotly_chart(fig, width="stretch")
+    with c2, st.container(border=True):
+        t = h.groupby("Type").size().reset_index(name="n")
+        fig = px.pie(t, names="Type", values="n", hole=.55, title="Mandatory vs non-mandatory",
+                     color="Type", color_discrete_map={"Mandatory (M)": NAVY, "Non-mandatory": "#73b3e7"})
+        fig.update_layout(**PLOT)
+        st.plotly_chart(fig, width="stretch")
+    for _, r in h.sort_values("date", ascending=False).head(15).iterrows():
+        with st.container(border=True):
+            tag = pill("M", NAVY) if r["update_type"] == "M" else pill("Non", GRAY)
+            st.markdown(f"{tag} **{r['posting']}** · {r['Jurisdiction']} · <span class='muted'>{str(r['date'])[:10]}</span>"
+                        f"<br><span class='muted'>{r['summary'] or ''}</span>", unsafe_allow_html=True)
+    disclaimer()
+
+
+def page_eposter():
+    banner("E-Poster Page", "Shareable list of current postings for remote employees")
+    loc = location_picker()
+    for r in [x for x in requirements(loc) if x["bucket"] == "Required"]:
+        with st.container(border=True):
+            st.markdown(f"**{r['name']}** · {r['jname']} · {link_md(r)}")
+    disclaimer()
+
+
+# ================================================================== NAV
+sidebar()
+nav = st.navigation({
+    "Intelligence": [st.Page(page_overview, title="Overview", icon="📊", url_path="overview", default=os.getenv("LLPI_PAGE") is None),
+                     st.Page(page_viewer, title="Poster viewer", icon="🖼️", url_path="viewer", default=os.getenv("LLPI_PAGE") == "viewer")],
+    "Research team": [st.Page(page_health, title="Link health", icon="🩺", url_path="health", default=os.getenv("LLPI_PAGE") == "health"),
+                      st.Page(page_recovery, title="Link recovery", icon="🛠️", url_path="recovery", default=os.getenv("LLPI_PAGE") == "recovery"),
+                      st.Page(page_actions, title="Action queue", icon="📥", url_path="actions", default=os.getenv("LLPI_PAGE") == "actions"),
+                      st.Page(page_changes, title="Change review", icon="🔍", url_path="changes", default=os.getenv("LLPI_PAGE") == "changes"),
+                      st.Page(page_rules, title="Rules", icon="📐", url_path="rules", default=os.getenv("LLPI_PAGE") == "rules"),
+                      st.Page(page_log, title="Agent log", icon="🧾", url_path="log", default=os.getenv("LLPI_PAGE") == "log")],
+    "Employer": [st.Page(page_my_postings, title="My postings", icon="✅", url_path="postings", default=os.getenv("LLPI_PAGE") == "postings"),
+                 st.Page(page_ask, title="Ask a question", icon="💬", url_path="ask", default=os.getenv("LLPI_PAGE") == "ask"),
+                 st.Page(page_feed, title="Changes feed", icon="📰", url_path="feed", default=os.getenv("LLPI_PAGE") == "feed"),
+                 st.Page(page_eposter, title="E-poster", icon="📱", url_path="eposter", default=os.getenv("LLPI_PAGE") == "eposter")],
+})
+nav.run()
