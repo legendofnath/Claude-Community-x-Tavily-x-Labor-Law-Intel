@@ -620,3 +620,18 @@ def reanalyze(change_id):
             WHERE id=?""", (a.get("change_type"), a.get("update_type"), a.get("summary"), json.dumps(a.get("clauses", [])),
                             a.get("explanation"), review["confidence"], json.dumps(review), change_id))
     return bool(a.get("summary"))
+
+
+def discover_state(state_name):
+    """Live lookup of a state's official required-poster page (for states not yet in the database)."""
+    res = t_search(f"{state_name} required workplace posters for employers official state labor department", max_results=10,
+                   purpose="state poster page discovery")
+    out, seen = [], set()
+    for x in res:
+        d = db.domain_of(x["url"])
+        if not d.endswith(".gov") or d in seen:
+            continue
+        seen.add(d)
+        out.append({"url": x["url"], "domain": d, "title": (x.get("title") or d)[:110],
+                    "snippet": re.sub(r"\s+", " ", x.get("content", ""))[:180]})
+    return out[:5]

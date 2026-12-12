@@ -17,6 +17,9 @@ if not db.q("SELECT count(*) AS n FROM postings")[0]["n"]:
     seed.run()
 else:
     seed.add_local()
+db.x("""UPDATE postings SET agency_id=(SELECT a.id FROM agencies a WHERE a.jurisdiction=postings.jurisdiction
+        AND (postings.name NOT LIKE '%Human Rights%' OR a.name LIKE '%Human Rights%') ORDER BY a.name LIKE '%Human Rights%' DESC, a.id LIMIT 1)
+        WHERE agency_id IS NULL""")
 import agents  # noqa: E402
 
 NAVY, BLUE, GOLD, RED, GREEN, GRAY = "#162e51", "#1a4480", "#ffbe2e", "#b50909", "#00a91c", "#71767a"
@@ -552,7 +555,7 @@ def location_picker():
     return loc
 
 
-INDUSTRIES = ["restaurant", "retail", "healthcare", "construction", "agriculture", "beauty",
+INDUSTRIES = ["Any / not industry-specific", "restaurant", "retail", "healthcare", "construction", "agriculture", "beauty",
               "warehouse", "manufacturing", "office / professional", "other"]
 STATES = {"US-CA": "California", "US-VA": "Virginia", "CA-ON": "Ontario"}
 
@@ -860,7 +863,23 @@ def page_find():
            "industry": ind, "headcount": int(hc)}
     reqs = requirements(loc)
     if not covered:
-        st.info(f"{label(pick).replace(' — coming soon', '')} state postings are coming soon. Federal postings below apply to every U.S. employer.")
+        sname = label(pick).replace(" — coming soon", "")
+        with st.container(border=True):
+            st.markdown(f"**{sname} state postings aren't in our reviewed database yet.** Federal postings below apply to every U.S. employer.")
+            key = f"disc_{pick}"
+            if st.button(f"🔎 Find {sname}'s official poster page (live, Tavily)", key=f"b{key}"):
+                with st.spinner(f"Searching official {sname} government sites…"):
+                    st.session_state[key] = agents.discover_state(sname)
+            if st.session_state.get(key) is not None:
+                res = st.session_state[key]
+                st.markdown(pill("Live results · not yet reviewed", GOLD) + "<span class='muted'>Official government (.gov) sites only</span>",
+                            unsafe_allow_html=True)
+                if not res:
+                    st.caption("No official government page found. Our research team will add this state.")
+                for r in res:
+                    c1, c2 = st.columns([5, 1])
+                    c1.markdown(f"**{r['title']}**  \n<span class='muted'>{r['domain']} · {r['snippet']}</span>", unsafe_allow_html=True)
+                    c2.link_button("Open ↗", r["url"], width="stretch")
     lv = lambda r: "federal" if r["jurisdiction"].endswith("FED") else ("state" if r["jurisdiction"] in ("US-CA", "US-VA", "CA-ON") else "local")
     kpis([("Federal", sum(lv(r) == "federal" for r in reqs), NAVY), ("State / province", sum(lv(r) == "state" for r in reqs), BLUE),
           ("City / county", sum(lv(r) == "local" for r in reqs), GREEN),
