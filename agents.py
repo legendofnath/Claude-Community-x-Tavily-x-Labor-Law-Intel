@@ -392,12 +392,26 @@ def find_newer_edition(posting_id):
                 WHERE p.id=?""", (posting_id,))[0]
     doms = domains_for(p["jurisdiction"])
     yr = datetime.now().year
-    res = t_search(f"{p['jname']} {p['name']} poster {yr} {yr + 1}", include_domains=doms,
+    cur = db.current_version(posting_id, approved_only=False)
+    # 1) Same official file name with a newer year (direct HTTP, no credits). Accepted only if the
+    #    official server actually returns a file.
+    if cur and cur.get("url"):
+        m = list(re.finditer(r"(19|20)\d{2}", cur["url"].rsplit("/", 1)[-1]))
+        if m:
+            old_year = int(m[-1].group(0))
+            name = cur["url"].rsplit("/", 1)[-1]
+            for y in range(yr + 1, old_year, -1):
+                cand = cur["url"][: -len(name)] + name[: m[-1].start()] + str(y) + name[m[-1].end():]
+                r = fetch(cand, timeout=15)
+                ok = r["status"] == 200 and (b"%PDF" in r["content"][:1024] or "pdf" in r["ctype"])
+                db.log_agent("App", "official file-name check", cand, db.domain_of(cand), f"HTTP {r['status']}{' - found' if ok else ''}")
+                if ok and approved_for(r["final_url"], p["jurisdiction"]):
+                    return r["final_url"]
+    res = t_search(f"{p['jname']} {p['name']} poster pdf {yr} {yr + 1}", include_domains=doms,
                    purpose="proactive change discovery")
     res = [x for x in res if approved_for(x["url"], p["jurisdiction"])]
     if not res:
         return None
-    cur = db.current_version(posting_id, approved_only=False)
     listing = "\n".join(f"[{i}] {x['url']}\n{x.get('content', '')[:300]}" for i, x in enumerate(res[:8]))
     out = as_json(ask_claude(f"""Current stored version of '{p['name']}' ({p['jname']}) is at {cur['url'] if cur else 'none'}
 (revision {cur['revision_date'] if cur else '?'}). From these official search results, pick the URL of the NEWEST
