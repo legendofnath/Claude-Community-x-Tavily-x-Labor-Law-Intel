@@ -478,7 +478,7 @@ NEW ({url}):
 {new_text[:7000]}
 
 Do this:
-1. Compare clause by clause; list only clauses that changed.
+1. Compare clause by clause; list only the most important changed clauses (max 8, keep each old/new under 25 words).
 2. change_type: one of new posting, amended content, wage or rate change, effective date change, translation released, formatting or QR only, discontinued.
 3. update_type: "M" (mandatory - employers must post the new version) or "Non".
 4. summary: one line, e.g. "Revised notice with the updated minimum wage of $X effective 1/1/2026."
@@ -489,7 +489,7 @@ Do this:
 Never invent numbers. Return JSON only:
 {{"change_type":"","update_type":"","summary":"","clauses":[{{"clause":"","old":"","new":""}}],
 "explanation":"","revision_date":null,"revision_basis":"unknown","effective_date":null,"statute":null,"confidence":0.0}}"""
-    return as_json(ask_claude(prompt, model=LARGE, max_tokens=2500, purpose="clause-by-clause compare"), {}) or {}
+    return as_json(ask_claude(prompt, model=LARGE, max_tokens=8000, purpose="clause-by-clause compare"), {}) or {}
 
 
 def ai_review(p, prev, new_text, url, a):
@@ -606,3 +606,17 @@ def live_research(question, location, doms):
         srcs = [x for x in t_search(question, include_domains=doms, purpose="Q&A fallback search")
                 if any(db.domain_of(x["url"]) == d or db.domain_of(x["url"]).endswith("." + d) for d in doms)]
     return srcs[:6]
+
+
+def reanalyze(change_id):
+    c = db.q("SELECT c.*, v.posting_id, v.url, v.extracted_text, v.previous_version FROM changes c JOIN versions v ON v.id=c.version_id WHERE c.id=?", (change_id,))[0]
+    p = db.q("SELECT * FROM postings WHERE id=?", (c["posting_id"],))[0]
+    prev = db.q("SELECT * FROM versions WHERE id=?", (c["previous_version"],))[0]
+    a = analyze_change(p, prev, c["extracted_text"], c["url"])
+    review = ai_review(p, prev, c["extracted_text"], c["url"], a)
+    db.x("UPDATE versions SET revision_date=?, revision_basis=?, effective_date=? WHERE id=?",
+         (a.get("revision_date"), a.get("revision_basis", "unknown"), a.get("effective_date"), c["version_id"]))
+    db.x("""UPDATE changes SET change_type=?, update_type=?, summary=?, details=?, explanation=?, ai_confidence=?, ai_review=?
+            WHERE id=?""", (a.get("change_type"), a.get("update_type"), a.get("summary"), json.dumps(a.get("clauses", [])),
+                            a.get("explanation"), review["confidence"], json.dumps(review), change_id))
+    return bool(a.get("summary"))

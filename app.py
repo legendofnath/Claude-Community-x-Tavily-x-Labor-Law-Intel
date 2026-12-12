@@ -403,6 +403,14 @@ def page_changes():
                    format_func=lambda i: labc[i], horizontal=True)
     c = next(x for x in ch if x["id"] == cid)
     prev = db.q("SELECT * FROM versions WHERE id=?", (c["previous_version"],))[0]
+    auto = not c["summary"] and not st.session_state.get(f"auto{c['id']}")
+    if auto or st.button("🧠 Re-run Claude analysis", key=f"re{c['id']}"):
+        st.session_state[f"auto{c['id']}"] = True
+        if not c["summary"]:
+            st.warning("Claude's analysis didn't come through. Running it again…")
+        with st.spinner("Claude is comparing the two versions clause by clause…"):
+            agents.reanalyze(c["id"])
+        st.rerun()
     t1, t2, t3, t4 = st.tabs(["Summary", "Side by side", "AI review", "Approve"])
     with t1:
         kpis([("Update type", c["update_type"] or "—", NAVY if c["update_type"] == "M" else GRAY),
