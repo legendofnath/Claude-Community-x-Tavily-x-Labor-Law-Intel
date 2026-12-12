@@ -15,13 +15,16 @@ st.set_page_config(page_title="Labor Law Posting Intelligence", page_icon="🏛�
 db.init()
 if not db.q("SELECT count(*) AS n FROM postings")[0]["n"]:
     seed.run()
+else:
+    seed.add_local()
 import agents  # noqa: E402
 
 NAVY, BLUE, GOLD, RED, GREEN, GRAY = "#162e51", "#1a4480", "#ffbe2e", "#b50909", "#00a91c", "#71767a"
 HEALTH_COLORS = {"Healthy": GREEN, "Healthy (moved)": "#4d8055", "Auto-updated, pending QC": GOLD,
                  "Unreachable": "#e66f0e", "Broken": RED, "Needs human action": "#8b0a03",
                  "Not checked": "#a9aeb1", "No source on file": "#dfe1e2", "Discontinued": "#565c65"}
-JNAME = {r["code"]: r["name"] for r in db.q("SELECT code,name FROM jurisdictions")}
+JNAME = {r["code"]: r["name"] for r in db.q("SELECT code,name FROM jurisdictions WHERE level NOT IN ('city','county')")}
+ALLJ = {r["code"]: r["name"] for r in db.q("SELECT code,name FROM jurisdictions")}
 PLOT = dict(template="plotly_white", font=dict(family="Source Sans Pro, Segoe UI, sans-serif", color="#1b1b1b"),
             margin=dict(l=10, r=10, t=40, b=10))
 
@@ -507,6 +510,8 @@ def page_log():
 def requirements(loc):
     par = db.q("SELECT parent FROM jurisdictions WHERE code=?", (loc["state"],))
     juris = [par[0]["parent"] if par and par[0]["parent"] else "US-FED", loc["state"]]
+    city = db.q("SELECT code FROM jurisdictions WHERE parent=? AND lower(name)=lower(?)", (loc["state"], loc.get("city") or ""))
+    juris += [c["code"] for c in city]
     rows = db.q(f"""SELECT p.*, j.name AS jname, s.url, s.link_health, s.source_class FROM postings p
                     JOIN jurisdictions j ON j.code=p.jurisdiction JOIN posting_sources s ON s.posting_id=p.id
                     WHERE p.jurisdiction IN ({','.join('?' * len(juris))}) AND p.status!='Discontinued'
@@ -721,10 +726,132 @@ def page_eposter():
     disclaimer()
 
 
+US_STATES = {"AL": "Alabama", "AK": "Alaska", "AZ": "Arizona", "AR": "Arkansas", "CA": "California", "CO": "Colorado",
+             "CT": "Connecticut", "DE": "Delaware", "DC": "District of Columbia", "FL": "Florida", "GA": "Georgia", "HI": "Hawaii",
+             "ID": "Idaho", "IL": "Illinois", "IN": "Indiana", "IA": "Iowa", "KS": "Kansas", "KY": "Kentucky", "LA": "Louisiana",
+             "ME": "Maine", "MD": "Maryland", "MA": "Massachusetts", "MI": "Michigan", "MN": "Minnesota", "MS": "Mississippi",
+             "MO": "Missouri", "MT": "Montana", "NE": "Nebraska", "NV": "Nevada", "NH": "New Hampshire", "NJ": "New Jersey",
+             "NM": "New Mexico", "NY": "New York", "NC": "North Carolina", "ND": "North Dakota", "OH": "Ohio", "OK": "Oklahoma",
+             "OR": "Oregon", "PA": "Pennsylvania", "RI": "Rhode Island", "SC": "South Carolina", "SD": "South Dakota",
+             "TN": "Tennessee", "TX": "Texas", "UT": "Utah", "VT": "Vermont", "VA": "Virginia", "WA": "Washington",
+             "WV": "West Virginia", "WI": "Wisconsin", "WY": "Wyoming"}
+LEVEL_ORDER = {"federal": 0, "state": 1, "province": 1, "county": 2, "city": 3}
+
+
+def state_counts():
+    rows = db.q("""SELECT j.code, count(p.id) n FROM jurisdictions j LEFT JOIN postings p ON p.jurisdiction=j.code
+                   OR p.jurisdiction IN (SELECT code FROM jurisdictions c WHERE c.parent=j.code)
+                   WHERE j.level IN ('state','province') GROUP BY j.code""")
+    return {r["code"]: r["n"] for r in rows}
+
+
+def by_agency(reqs, compact_key):
+    groups = {}
+    for r in reqs:
+        groups.setdefault(r["agency_id"], []).append(r)
+    ags = {a["id"]: a for a in db.q("SELECT a.*, j.level FROM agencies a LEFT JOIN jurisdictions j ON j.code=a.jurisdiction")}
+    order = sorted(groups, key=lambda a: (LEVEL_ORDER.get((ags.get(a) or {}).get("level"), 4), -len(groups[a])))
+    last = None
+    for i, aid in enumerate(order):
+        ag = ags.get(aid) or {"name": "Agency not recorded", "main_url": None, "level": "", "contact": None}
+        items = groups[aid]
+        lvl = {"federal": "Federal", "state": "State", "province": "Province", "city": "City", "county": "County"}.get(ag.get("level"), "")
+        jn = ALLJ.get(items[0]["jurisdiction"]) or items[0].get("jname", "")
+        head = {"federal": "Federal agencies", "state": f"{jn} agencies", "province": f"{jn} agencies"}.get(ag.get("level"), "Local (city / county)")
+        if head != last:
+            st.markdown(f"#### {head}")
+            last = head
+        req_n = sum(1 for x in items if x["bucket"] == "Required")
+        noun = "posting" if len(items) == 1 else "postings"
+        with st.expander(f"🏛️ {ag['name']}  ·  {len(items)} {noun}  ·  {req_n} required", expanded=False):
+            a, b = st.columns([3, 1])
+            a.markdown(f"<span class='muted'>Contact: {ag.get('contact') or 'not on file'}</span>", unsafe_allow_html=True)
+            if ag.get("main_url"):
+                b.link_button("Agency website ↗", ag["main_url"], width="stretch")
+            for r in sorted(items, key=lambda x: (x["bucket"] != "Required", not x["match"], x["name"])):
+                c1, c2 = st.columns([5, 1])
+                color = NAVY if r["bucket"] == "Required" else (GREEN if r["match"] else GRAY)
+                c1.markdown(pill(r["bucket"], color) + (pill("Your industry", GREEN) if r["match"] else "") +
+                            (pill("Update pending", GOLD) if r["pending"] else "") +
+                            f" **{r['name']}**  \n<span class='muted'>Revision {r['revision_date'] or 'unknown'} "
+                            f"({r['revision_basis'] or 'unknown'})" + (f" · {r['why']}" if r["why"] else "") + "</span>",
+                            unsafe_allow_html=True)
+                ok = r["link_health"] in ("Healthy", "Healthy (moved)", "Not checked") and r["url"]
+                if ok:
+                    c2.link_button("Open ↗", r["url"], width="stretch")
+                else:
+                    c2.caption("Link under review")
+
+
+def page_find():
+    banner("Find Your Required Postings", "Choose your state and city to see every labor law posting you need, grouped by issuing agency")
+    counts = state_counts()
+    st.session_state.setdefault("pick", "US-CA")
+    left, right = st.columns([3, 2])
+    with left, st.container(border=True):
+        codes = list(US_STATES)
+        status = ["Covered" if counts.get("US-" + c) else "Coming soon" for c in codes]
+        n = [counts.get("US-" + c, 0) for c in codes]
+        fig = px.choropleth(locations=codes, locationmode="USA-states", scope="usa", color=status,
+                            color_discrete_map={"Covered": BLUE, "Coming soon": "#dfe1e2"},
+                            hover_name=[US_STATES[c] for c in codes], custom_data=[n])
+        fig.update_traces(hovertemplate="<b>%{hovertext}</b><br>%{customdata[0]} postings on file<extra></extra>",
+                          marker_line_color="white")
+        sel = st.session_state.pick
+        if sel.startswith("US-"):
+            fig.add_choropleth(locations=[sel[3:]], z=[1], locationmode="USA-states", colorscale=[[0, GOLD], [1, GOLD]],
+                               showscale=False, hoverinfo="skip", marker_line_color=NAVY, marker_line_width=2)
+        fig.update_layout(**{**PLOT, "margin": dict(l=0, r=0, t=10, b=0)}, height=380, legend_title=None,
+                          legend=dict(orientation="h", y=-0.02), geo=dict(bgcolor="rgba(0,0,0,0)", lakecolor="white"))
+        ev = st.plotly_chart(fig, width="stretch", on_select="rerun", selection_mode="points", key="usmap")
+        try:
+            pts = ev.selection.points if ev else []
+        except Exception:
+            pts = []
+        if pts and pts[0].get("location") and "US-" + pts[0]["location"] != st.session_state.pick:
+            st.session_state.pick = "US-" + pts[0]["location"]
+            st.rerun()
+        st.caption("Click a state on the map, or pick one on the right.  🇨🇦 Canada: Ontario is available too.")
+    with right, st.container(border=True):
+        opts = ["US-" + c for c in US_STATES] + ["CA-ON"]
+        label = lambda c: "🇨🇦 Ontario (Canada)" if c == "CA-ON" else US_STATES[c[3:]] + ("" if counts.get(c) else " — coming soon")
+        pick = st.selectbox("State / province", opts, index=opts.index(st.session_state.pick), format_func=label)
+        if pick != st.session_state.pick:
+            st.session_state.pick = pick
+            st.rerun()
+        cities = [r["name"] for r in db.q("SELECT name FROM jurisdictions WHERE parent=? AND level IN ('city','county') ORDER BY name", (pick,))]
+        city = st.selectbox("City / county", ["No local ordinance on file (statewide only)"] + cities,
+                            help="Only cities and counties with their own posting ordinances are listed.")
+        a, b = st.columns(2)
+        ind = a.selectbox("Industry", INDUSTRIES)
+        hc = b.number_input("Employees", 1, 100000, 15)
+        if st.button("💾 Save as my business location", width="stretch", type="primary"):
+            loc0 = db.q("SELECT * FROM locations")[0]
+            db.x("UPDATE locations SET state=?, city=?, address=?, industry=?, headcount=? WHERE id=?",
+                 (pick, "" if city.startswith("No local") else city, "" if city.startswith("No local") else city, ind, int(hc), loc0["id"]))
+            st.toast("Saved. Open My postings for your checklist.")
+    covered = bool(counts.get(pick))
+    loc = {"state": pick if covered else "US-FED", "city": "" if city.startswith("No local") else city,
+           "industry": ind, "headcount": int(hc)}
+    reqs = requirements(loc)
+    if not covered:
+        st.info(f"{label(pick).replace(' — coming soon', '')} state postings are coming soon. Federal postings below apply to every U.S. employer.")
+    lv = lambda r: "federal" if r["jurisdiction"].endswith("FED") else ("state" if r["jurisdiction"] in ("US-CA", "US-VA", "CA-ON") else "local")
+    kpis([("Federal", sum(lv(r) == "federal" for r in reqs), NAVY), ("State / province", sum(lv(r) == "state" for r in reqs), BLUE),
+          ("City / county", sum(lv(r) == "local" for r in reqs), GREEN),
+          ("Required for you", sum(r["bucket"] == "Required" for r in reqs), GOLD),
+          ("Agencies", len({r["agency_id"] for r in reqs}), GRAY)])
+    st.write("")
+    st.markdown("### Postings by issuing agency")
+    by_agency(reqs, "find")
+    disclaimer()
+
+
 # ================================================================== NAV
 sidebar()
 nav = st.navigation({
-    "For employers": [st.Page(page_my_postings, title="My postings", icon="✅", url_path="postings", default=os.getenv("LLPI_PAGE") in (None, "postings")),
+    "For employers": [st.Page(page_find, title="Find my postings", icon="🗺️", url_path="find", default=os.getenv("LLPI_PAGE") in (None, "find")),
+                      st.Page(page_my_postings, title="My checklist", icon="✅", url_path="postings", default=os.getenv("LLPI_PAGE") == "postings"),
                       st.Page(page_viewer, title="Poster library", icon="🖼️", url_path="viewer", default=os.getenv("LLPI_PAGE") == "viewer"),
                       st.Page(page_ask, title="Ask a question", icon="💬", url_path="ask", default=os.getenv("LLPI_PAGE") == "ask"),
                       st.Page(page_feed, title="What's changing", icon="📰", url_path="feed", default=os.getenv("LLPI_PAGE") == "feed"),

@@ -185,7 +185,7 @@ def add_posting(juris, name, section, url, date_v, notes, sku=""):
     return pid, sid
 
 
-def seed_sheet(wb, sheet, juris):
+def seed_sheet(wb, sheet, juris, only=None):
     ws = wb[sheet]
     section = None
     count = 0
@@ -204,11 +204,24 @@ def seed_sheet(wb, sheet, juris):
         if up.startswith("CITY - POSTER NAME"):
             section = "city"
             continue
+        if up.startswith("INDUSTRY - POSTER NAME"):
+            section = "industry"
+            continue
+        if up.startswith("SUPPLMENTAL") or up.startswith("SUPPLEMENTAL"):
+            continue
         if section is None or up.endswith("REQUIREMENTS") or up in ("OTHER PRODUCTS",) or "FORMS/PAMPHLETS" in up:
             continue
-        if section == "city":
-            continue  # city postings for other CA cities are not needed for the OC demo
         url = link_of(row[4]) if len(row) > 4 else None
+        if only and section not in only:
+            continue
+        if section == "city":
+            add_city_posting(juris, at, url, row[1].value, link_of(row[3]) if len(row) > 3 else None)
+            count += 1
+            continue
+        if section == "industry":
+            add_industry_posting(juris, at, url, row[1].value)
+            count += 1
+            continue
         notes = []
         if len(row) > 3 and row[3].value and not link_of(row[3]):
             n = str(row[3].value)
@@ -220,6 +233,70 @@ def seed_sheet(wb, sheet, juris):
         add_posting(juris, at, section, url, row[1].value, notes)
         count += 1
     return count
+
+
+CITY_STOP = [" - ", " Minimum", " Fair", " Human", " Equal", " Paid", " Face", " Handwash", " Social", " Service",
+             " Workers", " Know", " Anti", " Formula", " Health", " Parity", " Worker", " MCO", " Covid", " Consideration",
+             " Family", " Opportunity", " Complete", " Hotel", " Supplemental"]
+CITY_FIX = {"Alamedia": "Alameda", "Berkley": "Berkeley", "Menlow Park": "Menlo Park", "El-Cerrito": "El Cerrito"}
+IWC = {1: ("Manufacturing Industry", "manufacturing"), 2: ("Personal Services Industry", "beauty"),
+       3: ("Canning, Freezing and Preserving Industry", "manufacturing"), 4: ("Professional, Technical, Clerical, Mechanical", "office / professional"),
+       5: ("Public Housekeeping Industry (restaurants, hotels)", "restaurant"), 6: ("Laundry, Linen Supply, Dry Cleaning", "other"),
+       7: ("Mercantile Industry", "retail"), 8: ("Handling Products After Harvest", "agriculture"), 9: ("Transportation Industry", "warehouse"),
+       10: ("Amusement and Recreation Industry", "other"), 11: ("Broadcasting Industry", "other"), 12: ("Motion Picture Industry", "other"),
+       13: ("Preparing Agricultural Products for Market", "agriculture"), 14: ("Agricultural Occupations", "agriculture"),
+       15: ("Household Occupation", "other"), 16: ("On-Site Construction, Drilling, Logging, Mining", "construction"),
+       17: ("Miscellaneous Employees", "other")}
+
+
+def city_of(raw):
+    n = str(raw).replace("\n", " ")
+    county = "(County)" in n
+    n = n.replace("City of ", "").replace("(City)", "").replace("(County)", "")
+    cut = min([n.find(k) for k in CITY_STOP if n.find(k) > 0] or [len(n)])
+    c = re.sub(r",? CA$", "", n[:cut].strip(" ,-")).strip(" ,-")
+    c = CITY_FIX.get(c, c)
+    return ((c + " County") if county else c), n[cut:]
+
+
+def add_city_posting(state, raw, url, date_v, page_url):
+    city, rest = city_of(raw)
+    code = "US-CA-" + re.sub(r"[^A-Z]", "", city.upper())[:12]
+    if not db.q("SELECT 1 FROM jurisdictions WHERE code=?", (code,)):
+        lvl = "county" if city.endswith("County") else "city"
+        db.x("INSERT INTO jurisdictions(code,name,level,parent,country,owner) VALUES(?,?,?,?,?,?)",
+             (code, city, lvl, state, "US", "Nathan"))
+        main = page_url or (f"https://{db.domain_of(url)}/" if url else None)
+        aid = db.x("INSERT INTO agencies(name,jurisdiction,main_url,contact) VALUES(?,?,?,NULL)",
+                   (("" if city.endswith("County") else "City of ") + city, code, main))
+        for u in {url, page_url} - {None}:
+            d = db.domain_of(u)
+            if d and not any(x in d for x in ("jdsupra", "laborlawcenter")):
+                db.x("INSERT OR IGNORE INTO approved_domains VALUES(?,?,?,?,?)", (d, code, aid, SEEDER + " - verify", db.now()[:10]))
+    aid = db.q("SELECT id FROM agencies WHERE jurisdiction=?", (code,))[0]["id"]
+    name, _ = clean_name(rest.strip(" -,"))
+    name = re.sub(r"(?i)\s*-?\s*(next (l|i)ncrease|new min|updates every|poster good|no increase|effective|next change|update \d).*$", "", name)
+    name = re.sub(r"https?://\S+", "", name).strip(" -?,")
+    pid = db.x("""INSERT INTO postings(jurisdiction,name,item_type,form_number,statute,agency_id,requirement,condition_reason,
+        industry_tags,status,sku,section) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+               (code, name.strip(" -") or "Local notice", "poster", "", "", aid, "required",
+                f"Employers with workers in {city}", "", "Working", "", "city"))
+    ok = bool(url) and db.is_approved(url)
+    db.x("INSERT INTO posting_sources(posting_id,language,url,source_class,link_health,original_url) VALUES(?,?,?,?,?,?)",
+         (pid, "EN", url, "official" if ok else None, "Not checked" if url else "No source on file", url))
+    if url:
+        d, basis = parse_date(date_v)
+        db.x("INSERT INTO versions(posting_id,version_number,url,revision_date,revision_basis,approval,created_at) VALUES(?,?,?,?,?,?,?)",
+             (pid, 0, url, d, basis, "approved", db.now()))
+
+
+def add_industry_posting(state, raw, url, date_v):
+    m = re.search(r"#\s*(\d+)", str(raw))
+    num = int(m.group(1)) if m else 0
+    title, tag = IWC.get(num, (str(raw), "other"))
+    pid, _ = add_posting(state, f"IWC Wage Order {num}: {title}", "posters", url, date_v, [])
+    db.x("UPDATE postings SET requirement='conditional', condition_reason=?, industry_tags=?, section='industry' WHERE id=?",
+         (f"Post the IWC wage order that covers your industry (Order {num})", tag, pid))
 
 
 def seed_ontario():
@@ -321,3 +398,11 @@ def run(reset=True):
 
 if __name__ == "__main__":
     print(run())
+
+
+def add_local():
+    """Add CA city/county and IWC industry postings to an existing database without touching other data."""
+    if db.q("SELECT 1 FROM jurisdictions WHERE level IN ('city','county') LIMIT 1"):
+        return 0
+    wb = openpyxl.load_workbook(AUDIT)
+    return seed_sheet(wb, "California", "US-CA", only=("city", "industry"))
