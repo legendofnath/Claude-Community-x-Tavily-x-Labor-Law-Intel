@@ -735,6 +735,15 @@ US_STATES = {"AL": "Alabama", "AK": "Alaska", "AZ": "Arizona", "AR": "Arkansas",
              "OR": "Oregon", "PA": "Pennsylvania", "RI": "Rhode Island", "SC": "South Carolina", "SD": "South Dakota",
              "TN": "Tennessee", "TX": "Texas", "UT": "Utah", "VT": "Vermont", "VA": "Virginia", "WA": "Washington",
              "WV": "West Virginia", "WI": "Wisconsin", "WY": "Wyoming"}
+STATE_CENTER = {"AL": (32.8, -86.8), "AK": (64.0, -150.0), "AZ": (34.3, -111.7), "AR": (34.9, -92.4), "CA": (37.2, -119.5),
+    "CO": (39.0, -105.5), "CT": (41.6, -72.7), "DE": (39.0, -75.5), "DC": (38.9, -77.0), "FL": (28.6, -82.4), "GA": (32.7, -83.4),
+    "HI": (20.8, -156.3), "ID": (44.4, -114.6), "IL": (40.0, -89.2), "IN": (39.9, -86.3), "IA": (42.1, -93.5), "KS": (38.5, -98.4),
+    "KY": (37.5, -85.3), "LA": (31.1, -92.0), "ME": (45.4, -69.2), "MD": (39.0, -76.8), "MA": (42.3, -71.8), "MI": (44.3, -85.4),
+    "MN": (46.3, -94.3), "MS": (32.7, -89.7), "MO": (38.4, -92.5), "MT": (47.0, -109.6), "NE": (41.5, -99.8), "NV": (39.3, -116.6),
+    "NH": (43.7, -71.6), "NJ": (40.2, -74.7), "NM": (34.4, -106.1), "NY": (42.9, -75.5), "NC": (35.6, -79.4), "ND": (47.5, -100.5),
+    "OH": (40.3, -82.8), "OK": (35.6, -97.5), "OR": (43.9, -120.6), "PA": (40.9, -77.8), "RI": (41.7, -71.5), "SC": (33.9, -80.9),
+    "SD": (44.4, -100.2), "TN": (35.9, -86.4), "TX": (31.5, -99.3), "UT": (39.3, -111.7), "VT": (44.1, -72.7), "VA": (37.5, -78.8),
+    "WA": (47.4, -120.5), "WV": (38.6, -80.6), "WI": (44.6, -89.9), "WY": (43.0, -107.6)}
 LEVEL_ORDER = {"federal": 0, "state": 1, "province": 1, "county": 2, "city": 3}
 
 
@@ -789,29 +798,45 @@ def page_find():
     st.session_state.setdefault("pick", "US-CA")
     left, right = st.columns([3, 2])
     with left, st.container(border=True):
-        codes = list(US_STATES)
-        status = ["Covered" if counts.get("US-" + c) else "Coming soon" for c in codes]
-        n = [counts.get("US-" + c, 0) for c in codes]
-        fig = px.choropleth(locations=codes, locationmode="USA-states", scope="usa", color=status,
-                            color_discrete_map={"Covered": BLUE, "Coming soon": "#dfe1e2"},
-                            hover_name=[US_STATES[c] for c in codes], custom_data=[n])
-        fig.update_traces(hovertemplate="<b>%{hovertext}</b><br>%{customdata[0]} postings on file<extra></extra>",
-                          marker_line_color="white")
-        sel = st.session_state.pick
-        if sel.startswith("US-"):
-            fig.add_choropleth(locations=[sel[3:]], z=[1], locationmode="USA-states", colorscale=[[0, GOLD], [1, GOLD]],
-                               showscale=False, hoverinfo="skip", marker_line_color=NAVY, marker_line_width=2)
-        fig.update_layout(**{**PLOT, "margin": dict(l=0, r=0, t=10, b=0)}, height=380, legend_title=None,
-                          legend=dict(orientation="h", y=-0.02), geo=dict(bgcolor="rgba(0,0,0,0)", lakecolor="white"))
-        ev = st.plotly_chart(fig, width="stretch", on_select="rerun", selection_mode="points", key="usmap")
+        import plotly.graph_objects as go
+        TILES = {"AK": (0, 0), "ME": (0, 10), "VT": (1, 9), "NH": (1, 10),
+                 "WA": (2, 0), "ID": (2, 1), "MT": (2, 2), "ND": (2, 3), "MN": (2, 4), "IL": (2, 5), "WI": (2, 6), "MI": (2, 7), "NY": (2, 8), "RI": (2, 9), "MA": (2, 10),
+                 "OR": (3, 0), "NV": (3, 1), "WY": (3, 2), "SD": (3, 3), "IA": (3, 4), "IN": (3, 5), "OH": (3, 6), "PA": (3, 7), "NJ": (3, 8), "CT": (3, 9),
+                 "CA": (4, 0), "UT": (4, 1), "CO": (4, 2), "NE": (4, 3), "MO": (4, 4), "KY": (4, 5), "WV": (4, 6), "VA": (4, 7), "MD": (4, 8), "DE": (4, 9),
+                 "AZ": (5, 1), "NM": (5, 2), "KS": (5, 3), "AR": (5, 4), "TN": (5, 5), "NC": (5, 6), "SC": (5, 7), "DC": (5, 8),
+                 "OK": (6, 3), "LA": (6, 4), "MS": (6, 5), "AL": (6, 6), "GA": (6, 7), "HI": (7, 0), "TX": (7, 3), "FL": (7, 8)}
+        sel = st.session_state.pick[3:] if st.session_state.pick.startswith("US-") else ""
+        codes = list(TILES)
+        colors = [GOLD if c == sel else (BLUE if counts.get("US-" + c) else "#dfe1e2") for c in codes]
+        tcolor = ["white" if counts.get("US-" + c) and c != sel else NAVY for c in codes]
+        fig = go.Figure(go.Scatter(
+            x=[TILES[c][1] for c in codes], y=[-TILES[c][0] for c in codes], mode="markers+text", text=codes, customdata=codes,
+            marker=dict(symbol="square", size=36, color=colors, line=dict(color="white", width=2)),
+            textfont=dict(color=tcolor, size=12, family="Source Sans Pro, Segoe UI, sans-serif"),
+            hovertext=[f"{US_STATES[c]} · {counts.get('US-' + c, 0)} postings" + ("" if counts.get("US-" + c) else " (coming soon)") for c in codes],
+            hoverinfo="text"))
+        fig.update_layout(**{**PLOT, "margin": dict(l=0, r=0, t=0, b=0)}, height=330, showlegend=False, dragmode=False,
+                          xaxis=dict(visible=False, range=[-0.7, 10.7]), yaxis=dict(visible=False, range=[-7.7, 0.7]),
+                          plot_bgcolor="white")
+        ev = st.plotly_chart(fig, width="stretch", on_select="rerun", selection_mode="points", key=f"usmap_{st.session_state.pick}",
+                             config={"displayModeBar": False})
         try:
             pts = ev.selection.points if ev else []
         except Exception:
             pts = []
-        if pts and pts[0].get("location") and "US-" + pts[0]["location"] != st.session_state.pick:
-            st.session_state.pick = "US-" + pts[0]["location"]
+        hit = None
+        pos = {(v[1], -v[0]): k for k, v in TILES.items()}
+        for p in pts:
+            if p.get("x") is not None and p.get("y") is not None:
+                hit = pos.get((int(round(p["x"])), int(round(p["y"]))))
+            if hit:
+                break
+        if hit in US_STATES and "US-" + hit != st.session_state.pick:
+            st.session_state.pick = "US-" + hit
             st.rerun()
-        st.caption("Click a state on the map, or pick one on the right.  🇨🇦 Canada: Ontario is available too.")
+        st.markdown(pill("Covered", BLUE) + pill("Selected", "#c99400") + "<span class='pill' style='background:#dfe1e2;color:#3d4551'>Coming soon</span>",
+                    unsafe_allow_html=True)
+        st.caption("Click a state, or pick one on the right. 🇨🇦 Canada: Ontario is in the list too.")
     with right, st.container(border=True):
         opts = ["US-" + c for c in US_STATES] + ["CA-ON"]
         label = lambda c: "🇨🇦 Ontario (Canada)" if c == "CA-ON" else US_STATES[c[3:]] + ("" if counts.get(c) else " — coming soon")
