@@ -497,7 +497,8 @@ def page_log():
 
 # ================================================================== EMPLOYER
 def requirements(loc):
-    juris = ["US-FED", loc["state"]]
+    par = db.q("SELECT parent FROM jurisdictions WHERE code=?", (loc["state"],))
+    juris = [par[0]["parent"] if par and par[0]["parent"] else "US-FED", loc["state"]]
     rows = db.q(f"""SELECT p.*, j.name AS jname, s.url, s.link_health, s.source_class FROM postings p
                     JOIN jurisdictions j ON j.code=p.jurisdiction JOIN posting_sources s ON s.posting_id=p.id
                     WHERE p.jurisdiction IN ({','.join('?' * len(juris))}) AND p.status!='Discontinued'
@@ -533,50 +534,114 @@ def link_md(r):
 
 def location_picker():
     locs = db.q("SELECT * FROM locations")
-    lab = {l["id"]: f"{l['name']} · {l['zip']}" for l in locs}
-    lid = st.selectbox("Location", list(lab), format_func=lambda i: lab.get(i, str(i)), key="locsel")
-    return next(l for l in locs if l["id"] == lid)
+    loc = locs[0]
+    st.caption(f"📍 {loc['city']} {loc['zip']} · {loc['headcount']} employees · {loc['industry']} — change it under My postings › Business profile")
+    return loc
+
+
+INDUSTRIES = ["restaurant", "retail", "healthcare", "construction", "agriculture", "beauty",
+              "warehouse", "manufacturing", "office / professional", "other"]
+STATES = {"US-CA": "California", "US-VA": "Virginia", "CA-ON": "Ontario"}
+
+
+def delivery(r):
+    reason = (r["why"] or "").lower()
+    if "hire" in reason or "termination" in reason or r["item_type"] in ("pamphlet", "form"):
+        return "Give or email to employees"
+    if r["bucket"] == "Conditional" and not r["match"]:
+        return "Applies only if"
+    return "Post at the workplace"
+
+
+def posting_card(r, loc, done):
+    v = db.current_version(r["id"])
+    stale = r["id"] in done and done[r["id"]]["version_id"] != r["version_id"]
+    with st.container(border=True):
+        c1, c2 = st.columns([4, 1.4])
+        tags = pill(r["jname"], NAVY if r["jurisdiction"].endswith("FED") else BLUE)
+        if r["match"]:
+            tags += pill("Matches your industry", GREEN)
+        if r["pending"]:
+            tags += pill("Update coming — pending review", GOLD)
+        if stale:
+            tags += pill("New version — replace your copy", RED)
+        c1.markdown(f"{tags}<br><b style='font-size:1.05rem'>{r['name']}</b>"
+                    + (f"<br><span class='muted'>{r['why']}</span>" if r["why"] else ""), unsafe_allow_html=True)
+        ag = db.q("SELECT name FROM agencies WHERE id=?", (r["agency_id"],))
+        c1.markdown(f"<span class='muted'>Agency: {ag[0]['name'] if ag else '—'} · Revision: {r['revision_date'] or 'unknown'} "
+                    f"({r['revision_basis'] or 'unknown'}) · Effective: {(v or {}).get('effective_date') or '—'} · "
+                    f"Statute: {r['statute'] or 'not recorded yet'}</span>", unsafe_allow_html=True)
+        ok = r["link_health"] in ("Healthy", "Healthy (moved)", "Not checked") and r["url"]
+        if ok:
+            c2.link_button("📄 Open / print", r["url"], width="stretch")
+        else:
+            c2.caption("Official link under review")
+        if v and v.get("file_path") and os.path.exists(v["file_path"]) and not r["jurisdiction"].startswith("CA-"):
+            with open(v["file_path"], "rb") as f:
+                c2.download_button("⬇ Download", f.read(), file_name=os.path.basename(v["file_path"]),
+                                   key=f"dl{r['id']}", width="stretch")
+        is_done = r["id"] in done and not stale
+        val = c2.checkbox("Done", value=is_done, key=f"ck{loc['id']}_{r['id']}")
+        if val and not is_done:
+            db.x("DELETE FROM checklist_items WHERE location_id=? AND posting_id=?", (loc["id"], r["id"]))
+            db.x("INSERT INTO checklist_items(location_id,posting_id,version_id,displayed,date,confirmed_by) VALUES(?,?,?,?,?,?)",
+                 (loc["id"], r["id"], r["version_id"], 1, db.now()[:10], "HR"))
+            st.rerun()
 
 
 def page_my_postings():
-    banner("My Required Postings", "What your location must display, with official links and version status")
-    loc = location_picker()
+    banner("My Compliance Postings", "What your business must post, hand out and keep current — with official links and effective dates")
+    locs = db.q("SELECT * FROM locations")
+    loc = locs[0]
+    with st.expander("🏢 Business profile", expanded=False):
+        with st.form("profile"):
+            a, b, c = st.columns(3)
+            state = a.selectbox("State / province", list(STATES), index=list(STATES).index(loc["state"]) if loc["state"] in STATES else 0,
+                                format_func=lambda k: STATES[k])
+            city = b.text_input("City", loc["city"])
+            zp = c.text_input("ZIP / postal code", loc["zip"])
+            d, e, f = st.columns(3)
+            ind = d.selectbox("Industry", INDUSTRIES, index=INDUSTRIES.index(loc["industry"]) if loc["industry"] in INDUSTRIES else 0)
+            hc = e.number_input("Employees", 1, 100000, int(loc["headcount"]))
+            rem = f.checkbox("Some employees work remotely", bool(loc["remote_workers"]))
+            if st.form_submit_button("Update my requirements", type="primary"):
+                db.x("UPDATE locations SET state=?, city=?, address=?, zip=?, industry=?, headcount=?, remote_workers=? WHERE id=?",
+                     (state, city, city, zp, ind, int(hc), int(rem), loc["id"]))
+                st.rerun()
     reqs = requirements(loc)
+    for r in reqs:
+        r["delivery"] = delivery(r)
     done = {c["posting_id"]: c for c in db.q("SELECT * FROM checklist_items WHERE location_id=?", (loc["id"],))}
-    req = [r for r in reqs if r["bucket"] == "Required"]
-    shown = sum(1 for r in req if r["id"] in done and done[r["id"]]["version_id"] == r["version_id"])
-    kpis([("Location", loc["city"], BLUE), ("Employees", loc["headcount"], BLUE),
-          ("Required postings", len(req), NAVY), ("Displayed", f"{shown}/{len(req)}", GREEN),
-          ("New versions pending", sum(r["pending"] for r in reqs), GOLD)])
+    post = [r for r in reqs if r["delivery"] == "Post at the workplace"]
+    give = [r for r in reqs if r["delivery"] == "Give or email to employees"]
+    cond = [r for r in reqs if r["delivery"] == "Applies only if"]
+    need = post + give
+    finished = sum(1 for r in need if r["id"] in done and done[r["id"]]["version_id"] == r["version_id"])
+    kpis([(f"{loc['city']} · {loc['zip']}", f"{loc['headcount']} staff", BLUE),
+          ("To post", len(post), NAVY), ("To hand out", len(give), BLUE),
+          ("Completed", f"{finished}/{len(need)}", GREEN),
+          ("Updates pending", sum(r["pending"] for r in reqs), GOLD)])
     st.write("")
-    st.caption(f"Federal + California · industry: {loc['industry']} · no Aliso Viejo / Orange County local postings on file.")
-    tabs = st.tabs([f"Required ({len(req)})", f"Conditional ({sum(r['bucket'] == 'Conditional' for r in reqs)})",
-                    f"Optional ({sum(r['bucket'] == 'Optional' for r in reqs)})"])
-    for tab, bucket in zip(tabs, ["Required", "Conditional", "Optional"]):
-        with tab:
-            items = sorted([r for r in reqs if r["bucket"] == bucket], key=lambda r: (not r["match"], r["jname"] != "California"))
-            for r in items:
-                with st.container(border=True):
-                    c1, c2 = st.columns([5, 1])
-                    stale = r["id"] in done and done[r["id"]]["version_id"] != r["version_id"]
-                    tags = pill(r["jname"], NAVY if r["jurisdiction"] == "US-FED" else BLUE)
-                    if r["match"]:
-                        tags += pill("Matches your industry", GREEN)
-                    if r["pending"]:
-                        tags += pill("New version pending review", GOLD)
-                    if stale:
-                        tags += pill("Version changed since you displayed it", RED)
-                    c1.markdown(f"{tags}<br>**{r['name']}**" + (f"<br><span class='muted'>{r['why']}</span>" if r["why"] else ""),
-                                unsafe_allow_html=True)
-                    c1.caption(f"Revision {r['revision_date'] or 'unknown'} ({r['revision_basis'] or 'unknown'}) · "
-                               f"source: {r['source_class'] or '—'} · {link_md(r)}")
-                    is_done = r["id"] in done and not stale
-                    val = c2.checkbox("Displayed", value=is_done, key=f"ck{loc['id']}_{r['id']}")
-                    if val and not is_done:
-                        db.x("DELETE FROM checklist_items WHERE location_id=? AND posting_id=?", (loc["id"], r["id"]))
-                        db.x("INSERT INTO checklist_items(location_id,posting_id,version_id,displayed,date,confirmed_by) VALUES(?,?,?,?,?,?)",
-                             (loc["id"], r["id"], r["version_id"], 1, db.now()[:10], "HR"))
-                        st.rerun()
+    st.progress(finished / len(need) if need else 0.0, text=f"Compliance checklist: {finished} of {len(need)} done")
+    if loc["remote_workers"]:
+        st.info("You have remote employees: share these postings electronically using your **E-poster** page.")
+    t1, t2, t3 = st.tabs([f"🖨️ Post at the workplace ({len(post)})", f"✉️ Give or email to employees ({len(give)})",
+                          f"❔ Applies only if… ({len(cond)})"])
+    order = lambda r: (not r["match"], r["jurisdiction"].endswith("FED"), r["name"])
+    with t1:
+        for r in sorted(post, key=order):
+            posting_card(r, loc, done)
+    with t2:
+        for r in sorted(give, key=order):
+            posting_card(r, loc, done)
+    with t3:
+        st.caption("These apply only to certain employers. Check the condition under each title.")
+        for r in sorted(cond, key=order):
+            posting_card(r, loc, done)
+    csv = pd.DataFrame([{"Posting": r["name"], "Jurisdiction": r["jname"], "What to do": r["delivery"],
+                         "Condition": r["why"], "Revision date": r["revision_date"], "Date basis": r["revision_basis"],
+                         "Official link": r["url"], "Done": "yes" if r["id"] in done else "no"} for r in reqs]).to_csv(index=False)
+    st.download_button("⬇ Download my checklist (CSV)", csv, file_name=f"posting-checklist-{loc['zip']}.csv")
     disclaimer()
 
 
@@ -614,7 +679,7 @@ def page_feed():
     banner("Changes Feed", "Posting updates that affect your jurisdictions")
     loc = location_picker()
     h = history_df()
-    h = h[h.jurisdiction.isin(["US-FED", loc["state"]])] if not h.empty else h
+    h = h[h.jurisdiction.isin(["US-FED", "CA-FED", loc["state"]])] if not h.empty else h
     if h.empty:
         st.info("No changes yet.")
         return
@@ -651,17 +716,17 @@ def page_eposter():
 # ================================================================== NAV
 sidebar()
 nav = st.navigation({
-    "Intelligence": [st.Page(page_overview, title="Overview", icon="📊", url_path="overview", default=os.getenv("LLPI_PAGE") is None),
-                     st.Page(page_viewer, title="Poster viewer", icon="🖼️", url_path="viewer", default=os.getenv("LLPI_PAGE") == "viewer")],
-    "Research team": [st.Page(page_health, title="Link health", icon="🩺", url_path="health", default=os.getenv("LLPI_PAGE") == "health"),
+    "For employers": [st.Page(page_my_postings, title="My postings", icon="✅", url_path="postings", default=os.getenv("LLPI_PAGE") in (None, "postings")),
+                      st.Page(page_viewer, title="Poster library", icon="🖼️", url_path="viewer", default=os.getenv("LLPI_PAGE") == "viewer"),
+                      st.Page(page_ask, title="Ask a question", icon="💬", url_path="ask", default=os.getenv("LLPI_PAGE") == "ask"),
+                      st.Page(page_feed, title="What's changing", icon="📰", url_path="feed", default=os.getenv("LLPI_PAGE") == "feed"),
+                      st.Page(page_eposter, title="E-poster (remote staff)", icon="📱", url_path="eposter", default=os.getenv("LLPI_PAGE") == "eposter")],
+    "Compliance team (admin)": [st.Page(page_overview, title="Intelligence overview", icon="📊", url_path="overview", default=os.getenv("LLPI_PAGE") == "overview"),
+                      st.Page(page_health, title="Link health", icon="🩺", url_path="health", default=os.getenv("LLPI_PAGE") == "health"),
                       st.Page(page_recovery, title="Link recovery", icon="🛠️", url_path="recovery", default=os.getenv("LLPI_PAGE") == "recovery"),
                       st.Page(page_actions, title="Action queue", icon="📥", url_path="actions", default=os.getenv("LLPI_PAGE") == "actions"),
                       st.Page(page_changes, title="Change review", icon="🔍", url_path="changes", default=os.getenv("LLPI_PAGE") == "changes"),
                       st.Page(page_rules, title="Rules", icon="📐", url_path="rules", default=os.getenv("LLPI_PAGE") == "rules"),
                       st.Page(page_log, title="Agent log", icon="🧾", url_path="log", default=os.getenv("LLPI_PAGE") == "log")],
-    "Employer": [st.Page(page_my_postings, title="My postings", icon="✅", url_path="postings", default=os.getenv("LLPI_PAGE") == "postings"),
-                 st.Page(page_ask, title="Ask a question", icon="💬", url_path="ask", default=os.getenv("LLPI_PAGE") == "ask"),
-                 st.Page(page_feed, title="Changes feed", icon="📰", url_path="feed", default=os.getenv("LLPI_PAGE") == "feed"),
-                 st.Page(page_eposter, title="E-poster", icon="📱", url_path="eposter", default=os.getenv("LLPI_PAGE") == "eposter")],
 })
 nav.run()
