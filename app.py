@@ -8,6 +8,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 import db
+import ui_helpers
 import seed
 
 st.set_page_config(page_title="Labor Law Posting Intelligence", page_icon="🏛️", layout="wide")
@@ -231,24 +232,28 @@ def page_viewer():
                 st.link_button("🏛️ Open agency site", p["main_url"], width="stretch")
     with right:
         canada = j.startswith("CA-")
-        tabs = st.tabs(["Live preview", "Archived copy", "Version history"])
+        tabs = st.tabs(["Archived copy", "Live site", "Version history"])
         with tabs[0]:
-            if p["url"]:
-                components.iframe(p["url"], height=620, scrolling=True)
-                st.caption("If this area stays blank, the agency's site blocks embedding. Use **Open official poster**.")
-            else:
-                st.info("No official link on file. This item is in the research queue.")
-        with tabs[1]:
             if canada:
                 st.info("Canadian posters are shown as official links only (Crown copyright).")
             elif v and v.get("file_path") and os.path.exists(v["file_path"]):
                 with open(v["file_path"], "rb") as f:
                     data = f.read()
-                st.download_button("Download archived file", data, file_name=os.path.basename(v["file_path"]))
-                if v["extracted_text"]:
+                img = ui_helpers.first_page_png(data)
+                if img:
+                    st.image(img, caption=f"Archived v{v['version_number']}, page 1", width="stretch")
+                elif v["extracted_text"]:
                     st.text_area("Archived text", v["extracted_text"][:6000], height=480)
+                st.download_button("Download archived file", data, file_name=os.path.basename(v["file_path"]))
             else:
-                st.caption("No archived copy yet. Copies are stored the first time the monitor reads this file.")
+                st.caption("No archived copy yet. Copies are stored the first time the monitor reads this file. "
+                           "Use **Open official poster** to see it on the agency's site.")
+        with tabs[1]:
+            if p["url"]:
+                st.caption("Many agency sites block embedding, so this area may stay blank. Use **Open official poster**.")
+                components.iframe(p["url"], height=620, scrolling=True)
+            else:
+                st.info("No official link on file. This item is in the research queue.")
         with tabs[2]:
             for vv in db.q("SELECT * FROM versions WHERE posting_id=? ORDER BY version_number DESC", (pid,)):
                 with st.container(border=True):
@@ -344,6 +349,8 @@ def page_actions():
                     st.rerun()
                 if b.button("Reject", key=f"lr{r['id']}"):
                     agents.set_health(r["id"], "Needs human action")
+                    db.log_recovery(r["id"], "Human QC", f"Rejected by {reviewer}", r["url"], "Needs human action")
+                    db.log_human("reject link", r["name"], r["jurisdiction"], reviewer, r["url"])
                     st.rerun()
     with t2:
         if not rows:
@@ -358,27 +365,24 @@ def page_actions():
                     if agents.approved_for(new, r["jurisdiction"]):
                         agents.set_health(r["id"], "Healthy (moved)", "manual", url=new, cls="official")
                         db.log_recovery(r["id"], "Human", f"{reviewer} set URL", new, "Healthy (moved)")
+                        db.log_human("set URL", r["name"], r["jurisdiction"], reviewer, new)
                         st.rerun()
                     else:
                         st.error(f"{db.domain_of(new)} is not an approved agency domain.")
                 if b2.button("Approve domain", key=f"d{r['id']}") and new:
                     db.x("INSERT OR IGNORE INTO approved_domains VALUES(?,?,?,?,?)",
                          (db.domain_of(new), r["jurisdiction"], None, reviewer, db.now()[:10]))
+                    db.log_human("approve domain", db.domain_of(new), r["jurisdiction"], reviewer, new)
                     st.success(f"Approved {db.domain_of(new)}")
                 if b3.button("Mark discontinued", key=f"x{r['id']}"):
-                    db.x("UPDATE postings SET status='Discontinued' WHERE id=?", (r["posting_id"],))
-                    agents.set_health(r["id"], "Discontinued")
+                    db.set_discontinued(r["posting_id"], reviewer, "from Action Queue")
                     st.rerun()
                 st.markdown("**Recovery log**")
                 recovery_timeline(r["id"])
 
 
 def approve_change(c, reviewer, note):
-    db.x("UPDATE changes SET review_status='Approved', reviewer=?, reviewed_date=?, review_note=? WHERE id=?",
-         (reviewer, db.now(), note, c["id"]))
-    db.x("UPDATE versions SET approval='approved', release_date=? WHERE id=?", (db.now()[:10], c["version_id"]))
-    db.x("UPDATE posting_sources SET url=?, link_health='Healthy', source_class='official' WHERE posting_id=?", (c["url"], c["posting_id"]))
-    db.log_agent("Human", "QC approve change", c["name"], c["jurisdiction"], f"{reviewer}: {note}")
+    db.approve_change(c, reviewer, note)
 
 
 def page_changes():
@@ -397,6 +401,12 @@ def page_changes():
                 res = agents.detect_change(int(pid))
             st.toast(res.get("status", ""))
             st.rerun()
+        with st.expander("Posting has ended? Mark it discontinued"):
+            why = st.text_input("Reason (for example, the law expired)", key="discwhy")
+            if st.button("Mark discontinued", key="discbtn", disabled=not why):
+                db.set_discontinued(int(pid), reviewer, why)
+                st.toast("Marked discontinued. Employers no longer see it as required.")
+                st.rerun()
     ch = db.q("""SELECT c.*, v.posting_id, v.url, v.extracted_text, v.revision_date, v.revision_basis, v.effective_date,
                  v.previous_version, p.name, p.jurisdiction FROM changes c JOIN versions v ON v.id=c.version_id
                  JOIN postings p ON p.id=v.posting_id WHERE c.review_status='Pending QC'
@@ -460,6 +470,7 @@ def page_changes():
                 db.x("UPDATE changes SET review_status='Rejected', reviewer=?, reviewed_date=?, review_note=? WHERE id=?",
                      (reviewer, db.now(), note, c["id"]))
                 db.x("UPDATE versions SET approval='rejected' WHERE id=?", (c["version_id"],))
+                db.log_human("QC reject change", c["name"], c["jurisdiction"], reviewer, note)
                 st.rerun()
 
 
@@ -486,9 +497,11 @@ def page_rules():
                 a, b, _ = st.columns([1, 1, 3])
                 if a.button("Approve", key=f"ra{r['id']}", type="primary"):
                     db.x("UPDATE applicability_rules SET status='Approved', approved_by=? WHERE id=?", (reviewer, r["id"]))
+                    db.log_human("approve rule", r["name"], r["jurisdiction"], reviewer)
                     st.rerun()
                 if b.button("Reject", key=f"rr{r['id']}"):
                     db.x("UPDATE applicability_rules SET status='Rejected', approved_by=? WHERE id=?", (reviewer, r["id"]))
+                    db.log_human("reject rule", r["name"], r["jurisdiction"], reviewer)
                     st.rerun()
 
 
@@ -517,7 +530,7 @@ def requirements(loc):
     juris += [c["code"] for c in city]
     rows = db.q(f"""SELECT p.*, j.name AS jname, s.url, s.link_health, s.source_class FROM postings p
                     JOIN jurisdictions j ON j.code=p.jurisdiction JOIN posting_sources s ON s.posting_id=p.id
-                    WHERE p.jurisdiction IN ({','.join('?' * len(juris))}) AND p.status!='Discontinued'
+                    WHERE p.jurisdiction IN ({','.join('?' * len(juris))}) AND COALESCE(p.status,'')!='Discontinued'
                     ORDER BY p.jurisdiction DESC, p.id""", tuple(juris))
     rules = {r["posting_id"]: json.loads(r["conditions"] or "{}")
              for r in db.q("SELECT * FROM applicability_rules WHERE status='Approved'")}
@@ -799,6 +812,7 @@ def page_find():
     banner("Find Your Required Postings", "Choose your state and city to see every labor law posting you need, grouped by issuing agency")
     counts = state_counts()
     st.session_state.setdefault("pick", "US-CA")
+    st.session_state.setdefault("map_v", 0)          # bumped only to clear a stale map selection
     left, right = st.columns([3, 2])
     with left, st.container(border=True):
         import plotly.graph_objects as go
@@ -821,8 +835,10 @@ def page_find():
         fig.update_layout(**{**PLOT, "margin": dict(l=0, r=0, t=0, b=0)}, height=330, showlegend=False, dragmode=False,
                           xaxis=dict(visible=False, range=[-0.7, 10.7]), yaxis=dict(visible=False, range=[-7.7, 0.7]),
                           plot_bgcolor="white")
-        ev = st.plotly_chart(fig, width="stretch", on_select="rerun", selection_mode="points", key=f"usmap_{st.session_state.pick}",
-                             config={"displayModeBar": False})
+        # Keep the chart's key stable across picks. Changing it on every pick re-mounted the chart during the
+        # rerun, which could swallow the next click.
+        ev = st.plotly_chart(fig, width="stretch", on_select="rerun", selection_mode="points",
+                             key=f"usmap_{st.session_state.map_v}", config={"displayModeBar": False})
         try:
             pts = ev.selection.points if ev else []
         except Exception:
@@ -834,8 +850,10 @@ def page_find():
                 hit = pos.get((int(round(p["x"])), int(round(p["y"]))))
             if hit:
                 break
-        if hit in US_STATES and "US-" + hit != st.session_state.pick:
-            st.session_state.pick = "US-" + hit
+        new_pick = ui_helpers.map_pick(hit, st.session_state.pick, st.session_state.get("map_hit"), US_STATES)
+        st.session_state.map_hit = hit
+        if new_pick:
+            st.session_state.pick = new_pick
             st.rerun()
         st.markdown(pill("Covered", BLUE) + pill("Selected", "#c99400") + "<span class='pill' style='background:#dfe1e2;color:#3d4551'>Coming soon</span>",
                     unsafe_allow_html=True)
@@ -843,9 +861,13 @@ def page_find():
     with right, st.container(border=True):
         opts = ["US-" + c for c in US_STATES] + ["CA-ON"]
         label = lambda c: "🇨🇦 Ontario (Canada)" if c == "CA-ON" else US_STATES[c[3:]] + ("" if counts.get(c) else " — coming soon")
-        pick = st.selectbox("State / province", opts, index=opts.index(st.session_state.pick), format_func=label)
+        if st.session_state.get("pick_box") != st.session_state.pick:
+            st.session_state.pick_box = st.session_state.pick
+        pick = st.selectbox("State / province", opts, format_func=label, key="pick_box")
         if pick != st.session_state.pick:
             st.session_state.pick = pick
+            st.session_state.map_v += 1      # clear the old map selection so it can't pull the pick back
+            st.session_state.map_hit = None
             st.rerun()
         cities = [r["name"] for r in db.q("SELECT name FROM jurisdictions WHERE parent=? AND level IN ('city','county') ORDER BY name", (pick,))]
         city = st.selectbox("City / county", ["No local ordinance on file (statewide only)"] + cities,

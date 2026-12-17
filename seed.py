@@ -71,6 +71,38 @@ COND_KEYS = {
 INDUSTRY = {"PROP 65": "restaurant", "BARBERING": "beauty", "AGRICULTURAL": "agriculture",
             "MIGRANT": "agriculture", "INDUSTRIAL TRUCKS": "warehouse,manufacturing"}
 
+# Local (city/county) notices that only some employers must post. Checked against the upper-cased name.
+CITY_COND = [
+    (("HOTEL",), "Hotel employers only", "other"),
+    (("HEALTH CARE WORKER", "HEALTHCARE WORKER", "HEALTH CARE FACILIT", "HEALTHCARE FACILIT"),
+     "Covered health care facilities only", "healthcare"),
+    (("FAIR WORK WEEK", "FAIR WORKWEEK", "RETAIL"), "Covered retail employers only (check headcount threshold)", "retail"),
+    (("GROCERY",), "Grocery employers only", "retail"),
+    (("LIVING WAGE", "CONTRACTOR", "CITY CONTRACT"), "City contractors and grant recipients only", ""),
+    (("AIRPORT",), "Airport employers only", ""),
+    (("DOMESTIC WORKER", "HOUSEHOLD WORKER"), "Household employers of domestic workers only", ""),
+    (("CONSTRUCTION",), "Construction employers only", "construction"),
+]
+DISCONTINUED_MARKERS = ("discontinued", "expired", "no longer required", "no longer in effect", "rescinded",
+                        "repealed", "sunset")
+
+
+def is_discontinued(name, notes):
+    """True when the audit notes or the name say the posting has ended (e.g. the 2022 COVID-19 SPSL poster)."""
+    text = (name + " " + " ".join(n for n in notes if n)).lower()
+    if any(m in text for m in DISCONTINUED_MARKERS):
+        return True
+    return "covid" in text and "supplemental paid sick leave" in text
+
+
+def city_requirement(name, city):
+    up = name.upper()
+    for keys, reason, tag in CITY_COND:
+        if any(k in up for k in keys):
+            return "conditional", f"{reason} in {city}", tag
+    return "required", f"Employers with workers in {city}", ""
+
+
 STAFF = re.compile(r"\b(linda|linh|william dillan|steven alloway)\b", re.I)
 PHONE = re.compile(r"\(?\d{3}\)?[.\- ]\d{3}[.\- ]\d{4}")
 
@@ -168,7 +200,7 @@ def add_posting(juris, name, section, url, date_v, notes, sku=""):
     name, extra = clean_name(name)
     notes = [n for n in notes if n and not STAFF.search(n)] + extra
     req, reason, tags = classify(name, notes, section)
-    status = "Discontinued" if "discontinued" in " ".join(notes).lower() else "Working"
+    status = "Discontinued" if is_discontinued(name, notes) else "Working"
     ag = agency_for(url, juris)
     pid = db.x("""INSERT INTO postings(jurisdiction,name,item_type,form_number,statute,agency_id,
         requirement,condition_reason,industry_tags,status,sku,section)
@@ -277,10 +309,12 @@ def add_city_posting(state, raw, url, date_v, page_url):
     name, _ = clean_name(rest.strip(" -,"))
     name = re.sub(r"(?i)\s*-?\s*(next (l|i)ncrease|new min|updates every|poster good|no increase|effective|next change|update \d).*$", "", name)
     name = re.sub(r"https?://\S+", "", name).strip(" -?,")
+    name = name.strip(" -") or "Local notice"
+    req, reason, tags = city_requirement(name, city)
+    status = "Discontinued" if is_discontinued(name, []) else "Working"
     pid = db.x("""INSERT INTO postings(jurisdiction,name,item_type,form_number,statute,agency_id,requirement,condition_reason,
         industry_tags,status,sku,section) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
-               (code, name.strip(" -") or "Local notice", "poster", "", "", aid, "required",
-                f"Employers with workers in {city}", "", "Working", "", "city"))
+               (code, name, "poster", "", "", aid, req, reason, tags, status, "", "city"))
     ok = bool(url) and db.is_approved(url)
     db.x("INSERT INTO posting_sources(posting_id,language,url,source_class,link_health,original_url) VALUES(?,?,?,?,?,?)",
          (pid, "EN", url, "official" if ok else None, "Not checked" if url else "No source on file", url))
