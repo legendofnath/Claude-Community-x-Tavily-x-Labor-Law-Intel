@@ -30,6 +30,15 @@ and Claude reasons about what changed. A human approves everything before employ
 
 Fingerprint checks use direct HTTP, with no Tavily credits. Third-party pages are used only as leads and are never stored as a source.
 
+## Running tests
+```
+pip install -r requirements-dev.txt
+pytest
+```
+The tests use a temporary database and fake Claude and HTTP calls, so they need no API keys and spend no credits.
+
+If you already have a database from an earlier version, press **Reset demo data (re-import seed files)** once so city postings get their conditions and COVID-era postings are marked discontinued.
+
 ## Not in today's demo (what's next)
 Login, email alerts, every other jurisdiction, scheduled monitoring (weekly, plus daily from Nov to Jan and Jun to Jul), Spanish and French interface, and acknowledgment tracking.
 

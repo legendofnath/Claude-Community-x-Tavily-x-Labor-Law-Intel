@@ -105,6 +105,47 @@ def ask_claude(prompt, system="", model=None, max_tokens=1500, purpose="reason")
         return ""
 
 
+def _missing(data, schema):
+    """Names of required top-level fields missing from a parsed answer."""
+    if not isinstance(data, dict):
+        return ["<object>"]
+    return [k for k in schema.get("required", []) if k not in data]
+
+
+def ask_json(prompt, schema, system="", model=None, max_tokens=4000, purpose="reason", default=None, retries=1):
+    """Ask Claude for JSON that matches `schema` (structured outputs). Retries when required fields are
+    missing, and falls back to free-text parsing if structured outputs are unavailable."""
+    model = model or SMALL
+    default = {} if default is None else default
+    sys_prompt = system or "You are a careful labor-law posting compliance analyst."
+    for attempt in range(retries + 1):
+        try:
+            msg = claude_client().messages.create(
+                model=model, max_tokens=max_tokens, system=sys_prompt,
+                messages=[{"role": "user", "content": prompt}],
+                output_config={"format": {"type": "json_schema", "schema": schema}})
+        except TypeError:
+            # Older anthropic SDK without output_config: free text + best-effort parse.
+            return as_json(ask_claude(prompt, system, model, max_tokens, purpose), default) or default
+        except Exception as e:
+            db.log_agent("Claude", f"{purpose} [{model}]", prompt[:160], "", f"ERROR {e}")
+            return default
+        if getattr(msg, "stop_reason", "") == "refusal":
+            db.log_agent("Claude", f"{purpose} [{model}]", prompt[:160], "", "declined (refusal)")
+            return default
+        text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
+        try:
+            data = json.loads(text)
+        except Exception:
+            data = as_json(text, None)
+        missing = _missing(data, schema)
+        db.log_agent("Claude", f"{purpose} [{model}]", prompt[:160], "",
+                     (text[:300] if not missing else f"attempt {attempt + 1}: missing {missing}"))
+        if not missing:
+            return data
+    return default
+
+
 def as_json(text, default=None):
     if not text:
         return default
@@ -118,6 +159,38 @@ def as_json(text, default=None):
             except Exception:
                 continue
     return default
+
+
+def _obj(props, required=None):
+    return {"type": "object", "properties": props, "required": list(required or props),
+            "additionalProperties": False}
+
+
+STR, NUM, INT, BOOL = {"type": "string"}, {"type": "number"}, {"type": "integer"}, {"type": "boolean"}
+NSTR = {"type": ["string", "null"]}
+CHANGE_TYPES = ["new posting", "amended content", "wage or rate change", "effective date change",
+                "translation released", "formatting or QR only", "discontinued"]
+SCORES_SCHEMA = _obj({"scores": {"type": "array", "items": _obj(
+    {"i": INT, "confidence": NUM, "is_file": BOOL, "reason": STR})}})
+PICK_SCHEMA = _obj({"i": INT, "reason": STR})
+ANALYSIS_SCHEMA = _obj({
+    "change_type": {"type": "string", "enum": CHANGE_TYPES},
+    "update_type": {"type": "string", "enum": ["M", "Non"]},
+    "summary": STR,
+    "clauses": {"type": "array", "items": _obj({"clause": STR, "old": STR, "new": STR})},
+    "explanation": STR, "revision_date": NSTR,
+    "revision_basis": {"type": "string", "enum": ["printed", "effective", "url_inferred", "unknown"]},
+    "effective_date": NSTR, "statute": NSTR, "confidence": NUM})
+SECOND_SCHEMA = _obj({"change_type": {"type": "string", "enum": CHANGE_TYPES},
+                      "update_type": {"type": "string", "enum": ["M", "Non"]},
+                      "one_line": STR, "open_questions": {"type": "array", "items": STR}})
+RULE_SCHEMA = _obj({
+    "min_employees": {"type": ["integer", "null"]},
+    "industries": {"type": ["array", "null"], "items": STR},
+    "sector": NSTR,
+    "federal_contractor_only": BOOL, "remote_workers": NSTR, "statute_basis": NSTR,
+    "source_url": NSTR, "reasoning": STR})
+ANSWER_SCHEMA = _obj({"sufficient": BOOL, "answer": STR, "cited_ids": {"type": "array", "items": INT}})
 
 
 # ---------------------------------------------------------------- http + text
@@ -210,17 +283,47 @@ def set_health(source_id, health, status="", url=None, cls=None):
 
 
 # ---------------------------------------------------------------- step 1-2
+RETRY_DELAYS = [float(x) for x in os.getenv("LINK_RETRY_DELAYS", "2,6").split(",") if x.strip()]
+_sleep = time.sleep          # swapped out in tests
+
+
+def transient(status):
+    return status in ("timeout", "error", 403, 429) or (isinstance(status, int) and status >= 500)
+
+
+def fetch_with_retry(url, delays=None):
+    """fetch() with backoff for blocks, rate limits, timeouts and server errors."""
+    delays = RETRY_DELAYS if delays is None else delays
+    r = fetch(url)
+    for wait in delays:
+        if not transient(r["status"]):
+            break
+        _sleep(wait)
+        r = fetch(url)
+    return r
+
+
 def check_link(source_id):
     s = posting_ctx(source_id)
     if not s["url"]:
         set_health(source_id, "Broken", "no url")
         db.log_recovery(source_id, "1 Check", "No source URL on file", outcome="needs recovery")
         return "Broken"
-    r = fetch(s["url"])
+    r = fetch_with_retry(s["url"])
     st = r["status"]
-    if st in ("timeout", "error") or st in (403, 429) or (isinstance(st, int) and st >= 500):
+    if transient(st):
+        # Many government sites block scripts. Ask Tavily Extract to read the page before giving up.
+        txt = t_extract([s["url"]], "blocked link check").get(s["url"], "") if keys_ok()[0] else ""
+        score = overlap(s["name"], txt + " " + s["url"])
+        if txt and score >= 0.5 and approved_for(s["url"], s["jurisdiction"]):
+            set_health(source_id, "Healthy", st, cls="official")
+            db.log_recovery(source_id, "1 Check", f"HTTP {st} on direct request after {len(RETRY_DELAYS) + 1} tries, "
+                            f"but Tavily Extract read the page; title match {score:.0%}", outcome="Healthy")
+            return "Healthy"
         set_health(source_id, "Unreachable", st)
-        db.log_recovery(source_id, "1 Check", f"HTTP {st} {r['error']} - treated as Unreachable (retry 3x over 24h before recovery)", outcome="Unreachable")
+        db.log_recovery(source_id, "1 Check", f"HTTP {st} {r['error']} after {len(RETRY_DELAYS) + 1} tries and "
+                        f"{'an unreadable' if keys_ok()[0] else 'no'} Tavily Extract fallback - treated as Unreachable",
+                        outcome="Unreachable")
         return "Unreachable"
     if st != 200:
         set_health(source_id, "Broken", st)
@@ -344,8 +447,8 @@ CANDIDATES:
 
 Rules: the best candidate is the poster/notice file itself (PDF preferred) or the agency page that hosts it,
 for the SAME subject and posting. A generic home page or a different poster scores low.
-Return JSON only: {"scores":[{"i":0,"confidence":0.0-1.0,"is_file":true,"reason":"..."}]}"""
-    out = as_json(ask_claude(prompt, purpose="link-match scoring"), {}) or {}
+Give each candidate a confidence from 0.0 to 1.0."""
+    out = ask_json(prompt, SCORES_SCHEMA, purpose="link-match scoring")
     scores = out.get("scores", []) if isinstance(out, dict) else []
     for sc in scores:
         try:
@@ -413,11 +516,11 @@ def find_newer_edition(posting_id):
     if not res:
         return None
     listing = "\n".join(f"[{i}] {x['url']}\n{x.get('content', '')[:300]}" for i, x in enumerate(res[:8]))
-    out = as_json(ask_claude(f"""Current stored version of '{p['name']}' ({p['jname']}) is at {cur['url'] if cur else 'none'}
+    out = ask_json(f"""Current stored version of '{p['name']}' ({p['jname']}) is at {cur['url'] if cur else 'none'}
 (revision {cur['revision_date'] if cur else '?'}). From these official search results, pick the URL of the NEWEST
 edition of this same poster file (prefer a direct PDF). If none is newer, return -1.
 {listing}
-Return JSON only: {{"i": <index or -1>, "reason": "..."}}""", purpose="pick newest edition"), {}) or {}
+Set i to the index, or -1 if none is newer.""", PICK_SCHEMA, purpose="pick newest edition")
     i = out.get("i", -1) if isinstance(out, dict) else -1
     try:
         i = int(i)
@@ -426,9 +529,29 @@ Return JSON only: {{"i": <index or -1>, "reason": "..."}}""", purpose="pick newe
     return res[i]["url"] if 0 <= i < len(res) else None
 
 
+def _norm(t):
+    return re.sub(r"\s+", " ", t or "").strip()
+
+
+def known_version(posting_id, content_hash, text):
+    """A stored, non-rejected version with the same file or the same text, if any."""
+    text_hash = hashlib.sha256(text.encode()).hexdigest() if text else None
+    rows = db.q("""SELECT * FROM versions WHERE posting_id=? AND COALESCE(approval,'') != 'rejected'
+                   ORDER BY version_number DESC""", (posting_id,))
+    flat = _norm(text)
+    for v in rows:
+        if v.get("content_hash") and v["content_hash"] in (content_hash, text_hash):
+            return v
+        if flat and _norm(v.get("extracted_text")) == flat:
+            return v
+    return None
+
+
 def detect_change(posting_id, candidate_url=None):
     """Fingerprint -> extract -> compare. Creates a pending version + change if text changed."""
-    prev = db.current_version(posting_id, approved_only=False)
+    prev = db.q("""SELECT * FROM versions WHERE posting_id=? AND COALESCE(approval,'') != 'rejected'
+                   ORDER BY version_number DESC LIMIT 1""", (posting_id,))
+    prev = prev[0] if prev else None
     if not prev:
         return {"status": "no baseline version"}
     prev = ensure_version_text(prev)
@@ -448,11 +571,19 @@ def detect_change(posting_id, candidate_url=None):
         txt = t_extract([url], "new version text").get(url, "")
     if not txt:
         return {"status": "could not read new file", "url": url}
-    if re.sub(r"\s+", " ", txt).strip() == re.sub(r"\s+", " ", prev["extracted_text"] or "").strip():
-        db.log_agent("App", "fingerprint changed", url, "", "text identical - metadata-only change ignored")
-        return {"status": "metadata-only change ignored", "url": url}
+    known = known_version(posting_id, h, txt)
+    if known:
+        if known["approval"] == "pending":
+            ch = db.q("SELECT id FROM changes WHERE version_id=? ORDER BY id DESC LIMIT 1", (known["id"],))
+            db.log_agent("App", "fingerprint check", url, db.domain_of(url),
+                         f"already pending review as version {known['version_number']} - no duplicate created")
+            return {"status": "already pending", "url": url, "version_id": known["id"],
+                    "change_id": ch[0]["id"] if ch else None}
+        db.log_agent("App", "fingerprint check", url, db.domain_of(url),
+                     f"matches stored version {known['version_number']} - unchanged")
+        return {"status": "unchanged", "url": url}
     p = db.q("SELECT * FROM postings WHERE id=?", (posting_id,))[0]
-    vn = prev["version_number"] + 1
+    vn = db.q("SELECT MAX(version_number) AS m FROM versions WHERE posting_id=?", (posting_id,))[0]["m"] + 1
     path, h2 = archive(posting_id, vn, content, url)
     vid = db.x("""INSERT INTO versions(posting_id,version_number,url,file_path,content_hash,extracted_text,
         previous_version,approval,created_at) VALUES(?,?,?,?,?,?,?,?,?)""",
@@ -486,10 +617,9 @@ Do this:
 6. Dates: revision_date (as printed on NEW) and effective_date ONLY if they literally appear in NEW text; else null.
    revision_basis: printed | effective | url_inferred | unknown.
 7. statute: citation only if it literally appears in NEW text, else null.
-Never invent numbers. Return JSON only:
-{{"change_type":"","update_type":"","summary":"","clauses":[{{"clause":"","old":"","new":""}}],
-"explanation":"","revision_date":null,"revision_basis":"unknown","effective_date":null,"statute":null,"confidence":0.0}}"""
-    return as_json(ask_claude(prompt, model=LARGE, max_tokens=8000, purpose="clause-by-clause compare"), {}) or {}
+8. confidence: 0.0 to 1.0, how sure you are of this comparison.
+Never invent numbers."""
+    return ask_json(prompt, ANALYSIS_SCHEMA, model=LARGE, max_tokens=8000, purpose="clause-by-clause compare")
 
 
 def ai_review(p, prev, new_text, url, a):
@@ -502,11 +632,11 @@ def ai_review(p, prev, new_text, url, a):
         if val:
             found = str(val) in flat
             checks.append((f"{field} appears in source text", found, str(val)))
-    second = as_json(ask_claude(f"""Independently classify the change between OLD and NEW versions of "{p['name']}".
+    second = ask_json(f"""Independently classify the change between OLD and NEW versions of "{p['name']}".
 OLD: {(prev['extracted_text'] or '')[:4000]}
 NEW: {new_text[:4000]}
-Return JSON only: {{"change_type":"","update_type":"M or Non","one_line":"","open_questions":[""]}}""",
-                                 purpose="second independent compare"), {}) or {}
+update_type is "M" if employers must post the new version, else "Non".""", SECOND_SCHEMA,
+                      purpose="second independent compare")
     agree = (second.get("update_type") == a.get("update_type"))
     checks.append(("Second comparison agrees on M/Non", agree, f"{second.get('update_type')} vs {a.get('update_type')}"))
     base = float(a.get("confidence") or 0.6)
@@ -530,13 +660,11 @@ def draft_rule(posting_id):
                    max_results=6, purpose="applicability rule research")
     res = [x for x in res if approved_for(x["url"], p["jurisdiction"])]
     ctx = "\n\n".join(f"SOURCE {x['url']}\n{x.get('content', '')[:900]}" for x in res)
-    out = as_json(ask_claude(f"""Draft an applicability rule for the posting "{p['name']}" ({p['jname']}) using ONLY these
+    out = ask_json(f"""Draft an applicability rule for the posting "{p['name']}" ({p['jname']}) using ONLY these
 official sources. If a condition is not stated in the sources, use null. Do not guess.
 {ctx}
-Return JSON only: {{"min_employees":null,"industries":null,"sector":"private|public|all|null",
-"federal_contractor_only":false,"remote_workers":"how to share with remote workers or null",
-"statute_basis":"citation or null","source_url":"one of the source URLs or null","reasoning":""}}""",
-                             model=LARGE, purpose="draft applicability rule"), {}) or {}
+sector: "private", "public", "all" or null. remote_workers: how to share the posting with remote workers, or null. source_url: one of the source URLs or null.""",
+                   RULE_SCHEMA, model=LARGE, purpose="draft applicability rule")
     if out.get("source_url") and not approved_for(out["source_url"], p["jurisdiction"]):
         out["source_url"] = None
     rid = db.x("""INSERT INTO applicability_rules(posting_id,conditions,statute_basis,drafted_by,status)
@@ -550,15 +678,14 @@ def answer(question, location, records):
         f"- [{r['id']}] {r['jname']} | {r['name']} | {r['requirement']}{' (' + r['condition_reason'] + ')' if r['condition_reason'] else ''}"
         f" | URL {r['url']} | version {r['version_number']} | revision {r['revision_date']} ({r['revision_basis']})"
         for r in records)
-    first = as_json(ask_claude(f"""You answer an employer's question using ONLY the approved records below.
+    first = ask_json(f"""You answer an employer's question using ONLY the approved records below.
 Employer location: {location['city']}, ZIP {location['zip']}, {location['headcount']} employees, industry {location['industry']}.
 QUESTION: {question}
 APPROVED RECORDS:
 {recs}
 If the records fully answer it, write the answer citing record ids like [12]. If they don't, set sufficient=false.
-Never invent statutes, dates, wage rates, URLs or requirements.
-Return JSON only: {{"sufficient":true,"answer":"markdown","cited_ids":[]}}""",
-                               model=LARGE, max_tokens=1500, purpose="Q&A from approved records"), {}) or {}
+Never invent statutes, dates, wage rates, URLs or requirements. Write the answer in markdown.""",
+                     ANSWER_SCHEMA, model=LARGE, max_tokens=3000, purpose="Q&A from approved records")
     if first.get("sufficient"):
         return {"mode": "approved records", "answer": first.get("answer", ""),
                 "cited": [r for r in records if r["id"] in (first.get("cited_ids") or [])]}

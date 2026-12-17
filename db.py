@@ -126,6 +126,33 @@ def log_agent(tool, action, query="", domains="", result=""):
       (now(), tool, action, str(query)[:500], str(domains)[:300], str(result)[:500]))
 
 
+def log_human(action, item="", jurisdiction="", reviewer="", note=""):
+    """Audit-trail entry for a person's review decision."""
+    result = reviewer + (f": {note}" if note else "")
+    log_agent("Human", action, item, jurisdiction, result)
+
+
+def set_discontinued(posting_id, reviewer, note=""):
+    x("UPDATE postings SET status='Discontinued' WHERE id=?", (posting_id,))
+    x("UPDATE posting_sources SET link_health='Discontinued' WHERE posting_id=?", (posting_id,))
+    p = q("SELECT name, jurisdiction FROM postings WHERE id=?", (posting_id,))
+    if p:
+        log_human("mark discontinued", p[0]["name"], p[0]["jurisdiction"], reviewer, note)
+
+
+def approve_change(c, reviewer, note=""):
+    """Human QC approval: publish the new version, point the source at it, and record who did it.
+    `c` needs id, version_id, posting_id, url, name, jurisdiction and change_type."""
+    x("UPDATE changes SET review_status='Approved', reviewer=?, reviewed_date=?, review_note=? WHERE id=?",
+      (reviewer, now(), note, c["id"]))
+    x("UPDATE versions SET approval='approved', release_date=? WHERE id=?", (now()[:10], c["version_id"]))
+    x("UPDATE posting_sources SET url=?, link_health='Healthy', source_class='official' WHERE posting_id=?",
+      (c["url"], c["posting_id"]))
+    log_human("QC approve change", c["name"], c["jurisdiction"], reviewer, note)
+    if (c.get("change_type") or "").lower() == "discontinued":
+        set_discontinued(c["posting_id"], reviewer, "approved change says the posting is discontinued")
+
+
 def log_recovery(source_id, step, result, candidates="", outcome=""):
     x("INSERT INTO link_recovery_log(source_id,ts,step,result,candidates,outcome) VALUES(?,?,?,?,?,?)",
       (source_id, now(), step, result[:1000], str(candidates)[:2000], outcome))
